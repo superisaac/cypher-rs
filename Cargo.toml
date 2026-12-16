@@ -1,8 +1,8 @@
 [package]
 name = "cypher-rs-zk"
-version = "2.0.0"
-edition = "2021"
-rust-version = "1.74"
+version = "2.0.1"
+edition = "2024"
+rust-version = "1.100"
 authors = ["Zeng Ke <superisaac.ke@gmail.com>"]
 description = "openCypher front-end in Rust: lexer, parser, sema, plan, optimize, cost. Storage-agnostic."
 license = "MIT"

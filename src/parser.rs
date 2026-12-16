@@ -616,7 +616,7 @@ fn walk_show_constraint_filter(pair: Pair<Rule>) -> Result<ShowConstraintFilter,
         Rule::kw_relationship | Rule::kw_rel => Some(ConstraintEntity::Relationship),
         _ => None,
     };
-    let last = parts.last().unwrap_or(first);
+    let last = parts.next_back().unwrap_or(first);
     let constraint_type = match last.as_rule() {
         Rule::kw_unique | Rule::kw_uniqueness => ShowConstraintType::Uniqueness,
         Rule::kw_key => ShowConstraintType::Key,
@@ -872,7 +872,7 @@ fn walk_database_target(target: Pair<Rule>) -> Result<DatabaseTarget, ParseError
 }
 
 fn walk_database_language(pair: Pair<Rule>) -> Result<DatabaseCypherVersion, ParseError> {
-    match pair.into_inner().last().map(|token| token.as_str()) {
+    match pair.into_inner().next_back().map(|token| token.as_str()) {
         Some("5") => Ok(DatabaseCypherVersion::V5),
         Some("25") => Ok(DatabaseCypherVersion::V25),
         _ => Err(ParseError::Unexpected("invalid database language".into())),
@@ -907,7 +907,7 @@ fn walk_alter_database(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
         match part.as_rule() {
             Rule::kw_set => {}
             Rule::database_access => {
-                let access = match part.into_inner().last().map(|token| token.as_rule()) {
+                let access = match part.into_inner().next_back().map(|token| token.as_rule()) {
                     Some(Rule::kw_only) => DatabaseAccess::ReadOnly,
                     Some(Rule::kw_write) => DatabaseAccess::ReadWrite,
                     _ => {
@@ -953,10 +953,11 @@ fn walk_alter_database(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
                 settings.options.push((name, walk_expr(value)?));
             }
             Rule::database_alter_remove => {
-                let name =
-                    part.into_inner().last().map(ident_name).ok_or_else(|| {
-                        ParseError::Unexpected("missing database option name".into())
-                    })?;
+                let name = part
+                    .into_inner()
+                    .next_back()
+                    .map(ident_name)
+                    .ok_or_else(|| ParseError::Unexpected("missing database option name".into()))?;
                 if !option_names.insert(name.clone()) {
                     return Err(duplicate(&format!("REMOVE OPTION {name}")));
                 }
@@ -2277,7 +2278,7 @@ fn walk_subquery(pair: Pair<Rule>) -> Result<Clause, ParseError> {
                     .map(ident_name);
             }
             Rule::transaction_error => {
-                let mode = part.into_inner().last().ok_or_else(|| {
+                let mode = part.into_inner().next_back().ok_or_else(|| {
                     ParseError::Unexpected("ON ERROR: missing transaction error mode".into())
                 })?;
                 on_error = Some(if mode.as_rule() == Rule::transaction_retry {
@@ -2304,7 +2305,7 @@ fn walk_subquery(pair: Pair<Rule>) -> Result<Clause, ParseError> {
             Rule::transaction_disjoint => {
                 let policy = part
                     .into_inner()
-                    .last()
+                    .next_back()
                     .ok_or_else(|| ParseError::Unexpected("DISJOINT BY: missing policy".into()))?;
                 disjoint = Some(match policy.as_rule() {
                     Rule::kw_none => TransactionDisjoint::None,
