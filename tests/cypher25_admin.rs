@@ -1,12 +1,12 @@
 use cypher_rs_zk::admin::{
-    execute_admin, execute_admin_statements, execute_admin_statements_with_details, AdminBackend,
-    AdminBatchExecutionError, AdminExecutionError,
+    AdminBackend, AdminBatchExecutionError, AdminExecutionError, execute_admin,
+    execute_admin_statements, execute_admin_statements_with_details,
 };
 use cypher_rs_zk::ast::{
     AdminCommand, AdminCommandKind, Clause, ConstraintEntity, ShowConstraintFilter,
     ShowConstraintType, ShowIndexType,
 };
-use cypher_rs_zk::{parse, plan, QueryOption};
+use cypher_rs_zk::{QueryOption, parse, plan};
 
 #[test]
 fn validates_known_parameter_types_before_dispatching_admin_commands() {
@@ -238,13 +238,15 @@ fn show_transactions_preserves_id_filters_and_projection() {
     let query =
         parse("SHOW TRANSACTION 'neo4j-transaction-1', $ids YIELD transactionId AS id RETURN id")
             .unwrap();
-    let [Clause::AdminCommand(AdminCommand::ShowWithYield {
-        kind: AdminCommandKind::Transactions,
-        transaction_targets,
-        yields,
-        projection: Some(_),
-        ..
-    })] = query.clauses.as_slice()
+    let [
+        Clause::AdminCommand(AdminCommand::ShowWithYield {
+            kind: AdminCommandKind::Transactions,
+            transaction_targets,
+            yields,
+            projection: Some(_),
+            ..
+        }),
+    ] = query.clauses.as_slice()
     else {
         panic!("expected targeted SHOW TRANSACTIONS with projection");
     };
@@ -262,9 +264,11 @@ fn show_transactions_preserves_id_filters_and_projection() {
     assert!(!cypher_rs_zk::analyze(&parse("SHOW TRANSACTIONS $ids").unwrap()).has_errors());
 
     let invalid = parse("SHOW TRANSACTIONS ['neo4j-transaction-1', 42] YIELD *").unwrap();
-    assert!(cypher_rs_zk::analyze(&invalid)
-        .errors()
-        .any(|issue| issue.code == "type-mismatch"));
+    assert!(
+        cypher_rs_zk::analyze(&invalid)
+            .errors()
+            .any(|issue| issue.code == "type-mismatch")
+    );
 }
 
 #[test]
@@ -340,15 +344,17 @@ fn show_preserves_pagination_before_where_and_return() {
          WHERE name = 'system' RETURN db AS result ORDER BY result DESC SKIP 0 LIMIT 1",
     )
     .unwrap();
-    let [Clause::AdminCommand(AdminCommand::ShowWithYield {
-        yield_page: Some(page),
-        predicate: Some(_),
-        projection: Some(_),
-        order_by,
-        skip,
-        limit,
-        ..
-    })] = query.clauses.as_slice()
+    let [
+        Clause::AdminCommand(AdminCommand::ShowWithYield {
+            yield_page: Some(page),
+            predicate: Some(_),
+            projection: Some(_),
+            order_by,
+            skip,
+            limit,
+            ..
+        }),
+    ] = query.clauses.as_slice()
     else {
         panic!("expected separate YIELD and RETURN pagination");
     };
@@ -404,12 +410,16 @@ fn parses_show_users_and_roles() {
 
 #[test]
 fn show_kinds_expose_result_columns() {
-    assert!(AdminCommandKind::Databases
-        .result_columns()
-        .contains(&"name"));
-    assert!(AdminCommandKind::Privileges
-        .result_columns()
-        .contains(&"action"));
+    assert!(
+        AdminCommandKind::Databases
+            .result_columns()
+            .contains(&"name")
+    );
+    assert!(
+        AdminCommandKind::Privileges
+            .result_columns()
+            .contains(&"action")
+    );
 }
 
 #[test]
@@ -667,11 +677,13 @@ fn dispatches_valid_admin_commands_and_rejects_invalid_calls_before_dispatch() {
         (true, &["name"][..], "INVALID_SHOW_YIELD"),
     ] {
         let mut query = parse("SHOW DATABASES YIELD name").unwrap();
-        let [Clause::AdminCommand(AdminCommand::ShowWithYield {
-            yield_all: wildcard,
-            yields,
-            ..
-        })] = query.clauses.as_mut_slice()
+        let [
+            Clause::AdminCommand(AdminCommand::ShowWithYield {
+                yield_all: wildcard,
+                yields,
+                ..
+            }),
+        ] = query.clauses.as_mut_slice()
         else {
             panic!("expected SHOW with YIELD");
         };

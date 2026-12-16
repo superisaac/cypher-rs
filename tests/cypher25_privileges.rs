@@ -1,4 +1,4 @@
-use cypher_rs_zk::admin::{execute_admin, AdminBackend, AdminExecutionError};
+use cypher_rs_zk::admin::{AdminBackend, AdminExecutionError, execute_admin};
 use cypher_rs_zk::ast::{
     AdminCommand, AdminCommandKind, Clause, ShowPrivilegeOptions, ShowPrivilegeSubject,
 };

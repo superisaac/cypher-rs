@@ -55,9 +55,11 @@ fn semantic_analysis_binds_the_path_and_checks_schema() {
     let query = parse("MATCH p = (n:Missing)-[:BAD]->(m) RETURN p, n, m").unwrap();
     let report = analyze_with(&query, &OnlyPerson);
     assert!(report.bindings.contains("p"));
-    assert!(!report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable"));
+    assert!(
+        !report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable")
+    );
     let codes = report.errors().map(|issue| issue.code).collect::<Vec<_>>();
     assert!(codes.contains(&"unknown-label"));
     assert!(codes.contains(&"unknown-rel-type"));

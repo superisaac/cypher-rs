@@ -1,4 +1,4 @@
-use cypher_rs_zk::{parse, plan, Clause, Plan, QueryOption};
+use cypher_rs_zk::{Clause, Plan, QueryOption, parse, plan};
 
 #[test]
 fn parses_version_and_settings() {

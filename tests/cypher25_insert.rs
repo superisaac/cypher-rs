@@ -1,5 +1,5 @@
 use cypher_rs_zk::ast::Clause;
-use cypher_rs_zk::cost::{estimate_cost, CardinalityCostModel};
+use cypher_rs_zk::cost::{CardinalityCostModel, estimate_cost};
 use cypher_rs_zk::plan::Plan;
 use cypher_rs_zk::prune::required_input_columns;
 use cypher_rs_zk::{analyze, parse, plan};
@@ -31,9 +31,11 @@ fn insert_tracks_pattern_property_dependencies() {
 #[test]
 fn insert_rejects_referencing_a_new_entity_in_its_properties() {
     let query = parse("INSERT (n {owner: n.owner}) RETURN n").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "invalid-entity-reference"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "invalid-entity-reference")
+    );
     let query = parse("WITH 1 AS owner INSERT (n {owner: owner}) RETURN n").unwrap();
     assert!(!analyze(&query).has_errors());
     for source in [

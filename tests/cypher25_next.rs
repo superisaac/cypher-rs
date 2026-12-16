@@ -1,5 +1,5 @@
 use cypher_rs_zk::ast::Clause;
-use cypher_rs_zk::cost::{estimate_cost, CardinalityCostModel};
+use cypher_rs_zk::cost::{CardinalityCostModel, estimate_cost};
 use cypher_rs_zk::plan::Plan;
 use cypher_rs_zk::{
     analyze, estimate, optimize, output_columns, parse, plan, required_input_columns,
@@ -32,9 +32,11 @@ fn nested_union_keeps_local_bindings_and_projections_separate() {
         "RETURN EXISTS { MATCH (hidden) RETURN hidden AS value UNION RETURN hidden AS value }",
     ] {
         let report = analyze(&parse(source).unwrap());
-        assert!(report
-            .errors()
-            .any(|issue| issue.code == "unbound-variable"));
+        assert!(
+            report
+                .errors()
+                .any(|issue| issue.code == "unbound-variable")
+        );
     }
     let query = parse(
         "RETURN COUNT { RETURN 1 AS n NEXT RETURN n AS value UNION ALL RETURN n + 1 AS value }",
@@ -101,9 +103,11 @@ fn union_branches_isolate_local_bindings_and_validate_exports() {
          NEXT MATCH (local) RETURN n AS result UNION ALL RETURN local AS result",
     )
     .unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.message.contains("`local`")));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.message.contains("`local`"))
+    );
 
     let query = parse("RETURN 1 AS first UNION RETURN 2 AS second NEXT RETURN *").unwrap();
     assert_eq!(
@@ -319,8 +323,10 @@ fn next_inside_braced_conditional_branches_preserves_outer_scope() {
 
     let invalid =
         parse("WHEN true THEN { MATCH (local) RETURN 1 AS adjusted NEXT RETURN local }").unwrap();
-    assert!(analyze(&invalid)
-        .errors()
-        .any(|issue| issue.code == "unbound-variable"));
+    assert!(
+        analyze(&invalid)
+            .errors()
+            .any(|issue| issue.code == "unbound-variable")
+    );
     assert!(parse("WHEN true THEN { RETURN 1 AS adjusted NEXT }").is_err());
 }

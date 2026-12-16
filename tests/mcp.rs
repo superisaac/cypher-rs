@@ -7,7 +7,7 @@
 #![cfg(feature = "mcp")]
 
 use cypher_rs_zk::mcp::handle_request;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn req(method: &str, id: u64, params: Value) -> String {
     serde_json::to_string(&json!({
@@ -265,11 +265,13 @@ fn analyze_cypher25_let_returns_binding() {
         "cypher_analyze",
         json!({ "query": "CYPHER 25 LET 1 AS value RETURN value" }),
     );
-    assert!(v["bindings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|binding| binding == "value"));
+    assert!(
+        v["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|binding| binding == "value")
+    );
     assert!(v["issues"].as_array().unwrap().is_empty());
 }
 
@@ -310,10 +312,12 @@ fn cypher25_when_supports_explain_pipeline() {
     assert_eq!(v["parse"]["ok"], true);
     assert!(v["analyze"]["issues"].as_array().unwrap().is_empty());
     assert!(v["plan"].as_str().unwrap().contains("Conditional"));
-    assert!(v["optimized_plan"]
-        .as_str()
-        .unwrap()
-        .contains("Conditional"));
+    assert!(
+        v["optimized_plan"]
+            .as_str()
+            .unwrap()
+            .contains("Conditional")
+    );
     assert!(v["cost"]["cost"].as_f64().unwrap() >= 0.0);
 }
 
@@ -321,10 +325,12 @@ fn cypher25_when_supports_explain_pipeline() {
 fn mcp_plan_reports_management_boundary() {
     let response = call("cypher_plan", json!({ "query": "SHOW DATABASES" }));
     assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("administration"));
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("administration")
+    );
 }
 
 #[test]
@@ -335,11 +341,13 @@ fn validate_invalid_vector_options_reports_semantic_error() {
     );
     assert_eq!(v["parse_ok"], true);
     assert_eq!(v["analyze_ok"], false);
-    assert!(v["errors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|error| error["code"] == "INVALID_VECTOR_DIMENSIONS"));
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "INVALID_VECTOR_DIMENSIONS")
+    );
 }
 
 #[test]
@@ -382,40 +390,48 @@ fn mcp_explain_reports_management_boundary() {
 fn mcp_profile_reports_management_boundary() {
     let response = call("cypher_plan", json!({ "query": "PROFILE SHOW DATABASES" }));
     assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("administration"));
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("administration")
+    );
 }
 
 #[test]
 fn mcp_optimize_reports_management_boundary() {
     let response = call("cypher_optimize", json!({ "query": "SHOW DATABASES" }));
     assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("administration"));
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("administration")
+    );
 }
 
 #[test]
 fn mcp_cost_reports_management_boundary() {
     let response = call("cypher_cost", json!({ "query": "SHOW DATABASES" }));
     assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("administration"));
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("administration")
+    );
 }
 
 #[test]
 fn mcp_columns_reports_management_boundary() {
     let response = call("cypher_columns", json!({ "query": "SHOW DATABASES" }));
     assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("administration"));
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("administration")
+    );
 }
 
 #[test]
@@ -462,10 +478,12 @@ fn parse_duplicate_show_yield_binding_reports_error() {
         json!({ "query": "SHOW DATABASES YIELD name, name" }),
     );
     assert_eq!(v["ok"], false);
-    assert!(v["error"]
-        .as_str()
-        .unwrap()
-        .contains("duplicate result column"));
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate result column")
+    );
 }
 
 #[test]
@@ -475,10 +493,12 @@ fn parse_duplicate_show_yield_alias_reports_error() {
         json!({ "query": "SHOW DATABASES YIELD name AS value, type AS value" }),
     );
     assert_eq!(v["ok"], false);
-    assert!(v["error"]
-        .as_str()
-        .unwrap()
-        .contains("duplicate result column"));
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate result column")
+    );
 }
 
 #[test]

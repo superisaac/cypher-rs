@@ -2,8 +2,8 @@ use cypher_rs_zk::ast::{
     Clause, Expr, Literal, TransactionDisjoint, TransactionErrorMode, TransactionRetryFallback,
 };
 use cypher_rs_zk::{
-    analyze, analyze_with, optimize, output_columns, parse, plan, required_input_columns,
-    CypherType, Plan, Schema,
+    CypherType, Plan, Schema, analyze, analyze_with, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]
@@ -17,10 +17,12 @@ fn parses_batched_subqueries() {
             ..
         }
     ));
-    assert!(plan(&query)
-        .unwrap()
-        .to_string()
-        .contains("batch_size: Some(100)"));
+    assert!(
+        plan(&query)
+            .unwrap()
+            .to_string()
+            .contains("batch_size: Some(100)")
+    );
 }
 
 #[test]
@@ -48,16 +50,20 @@ fn transaction_result_columns_are_visible_only_after_the_call() {
     assert!(demand.contains("source") && !demand.contains("result"));
     let query =
         parse("CALL { RETURN 'text' AS result } IN TRANSACTIONS RETURN result + 1").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "type-mismatch"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "type-mismatch")
+    );
     let query = parse(
         "WITH result AS previous CALL { RETURN 1 AS result } IN TRANSACTIONS RETURN previous",
     )
     .unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "unbound-variable"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "unbound-variable")
+    );
 }
 
 #[test]
@@ -81,9 +87,11 @@ fn unit_transaction_hides_internal_bindings_and_preserves_input_cardinality() {
         cypher_rs_zk::estimate(input, &model).cardinality
     );
     let query = parse("CALL { CREATE (local:Item) } IN TRANSACTIONS RETURN local").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "unbound-variable"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "unbound-variable")
+    );
 }
 
 #[test]
@@ -96,10 +104,12 @@ fn parses_concurrent_batched_subqueries() {
             ..
         }
     ));
-    assert!(plan(&query)
-        .unwrap()
-        .to_string()
-        .contains("concurrent: true"));
+    assert!(
+        plan(&query)
+            .unwrap()
+            .to_string()
+            .contains("concurrent: true")
+    );
 }
 
 #[test]
@@ -180,17 +190,21 @@ fn transaction_size_parameters_require_integer_types() {
 fn rejects_zero_transaction_batch_size_during_analysis() {
     let query = parse("CALL { RETURN 1 AS value } IN TRANSACTIONS 0").unwrap();
     let report = cypher_rs_zk::analyze(&query);
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "INVALID_TRANSACTION_BATCH_SIZE"));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "INVALID_TRANSACTION_BATCH_SIZE")
+    );
 }
 
 #[test]
 fn rejects_duplicate_transaction_subquery_outputs() {
     let query = parse("CALL { RETURN 1 AS value, 2 AS value } IN TRANSACTIONS 10").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT")
+    );
 }
 
 #[test]
@@ -384,7 +398,9 @@ fn transaction_result_and_status_cannot_overwrite_existing_columns() {
         let query = parse(source).unwrap();
         assert_eq!(
             plan(&query),
-            Err(cypher_rs_zk::PlanError::TransactionOutputConflict("result".into())),
+            Err(cypher_rs_zk::PlanError::TransactionOutputConflict(
+                "result".into()
+            )),
             "{source}",
         );
     }

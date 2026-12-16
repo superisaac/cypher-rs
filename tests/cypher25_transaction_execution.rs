@@ -5,10 +5,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cypher_rs_zk::execution::{
-    execute, BatchTransaction, ExecutionContext, ExecutionError, QueryBackend, TransactionBackend,
-    TransactionFailure, TransactionOutput, TransactionStatus,
+    BatchTransaction, ExecutionContext, ExecutionError, QueryBackend, TransactionBackend,
+    TransactionFailure, TransactionOutput, TransactionStatus, execute,
 };
-use cypher_rs_zk::{analyze, optimize, output_columns, parse, plan, Expr, Literal, Plan};
+use cypher_rs_zk::{Expr, Literal, Plan, analyze, optimize, output_columns, parse, plan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
@@ -371,10 +371,10 @@ impl BatchTransaction for Backend {
                 return Err("concurrency was not reached".into());
             }
         }
-        if let Some(failures) = state.failures.get_mut(&n) {
-            if let Some(error) = failures.pop() {
-                return Err(error.into());
-            }
+        if let Some(failures) = state.failures.get_mut(&n)
+            && let Some(error) = failures.pop()
+        {
+            return Err(error.into());
         }
         let panic_on_row = state.panic_on_row == Some(n);
         let cancel_on_row = state.cancel_on_row == Some(n);

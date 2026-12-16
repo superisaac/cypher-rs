@@ -66,18 +66,22 @@ fn validates_clause_placement_inside_when_branches() {
 #[test]
 fn rejects_duplicate_when_branch_output_names() {
     let query = parse("WHEN true THEN RETURN 1 AS value, 2 AS value").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT")
+    );
 }
 
 #[test]
 fn rejects_mismatched_named_when_outputs() {
     let query =
         parse("WHEN true THEN RETURN 1 AS first NEXT WHEN false THEN RETURN 2 AS second").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "CONDITIONAL_OUTPUT_NAME_MISMATCH"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "CONDITIONAL_OUTPUT_NAME_MISMATCH")
+    );
     assert!(matches!(
         plan(&query),
         Err(cypher_rs_zk::plan::PlanError::ConditionalColumnNameMismatch)

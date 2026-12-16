@@ -34,13 +34,13 @@ pub mod sema;
 pub mod mcp;
 
 pub use ast::*;
-pub use cost::{estimate, estimate_cost, CardinalityCostModel, CostModel, Estimate};
+pub use cost::{CardinalityCostModel, CostModel, Estimate, estimate, estimate_cost};
 pub use error::ParseError;
 pub use optimize::optimize;
 pub use parser::parse;
-pub use plan::{plan, Plan, PlanError, ProjectExpr, SortKey};
+pub use plan::{Plan, PlanError, ProjectExpr, SortKey, plan};
 pub use prune::{output_columns, required_input_columns};
 pub use sema::{
-    analyze, analyze_with, infer_expression_type, infer_expression_type_with, AnalysisReport,
-    CypherType, FunctionSignature, PermissiveSchema, Schema, SemIssue, SemSeverity,
+    AnalysisReport, CypherType, FunctionSignature, PermissiveSchema, Schema, SemIssue, SemSeverity,
+    analyze, analyze_with, infer_expression_type, infer_expression_type_with,
 };

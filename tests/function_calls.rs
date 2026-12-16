@@ -73,9 +73,11 @@ fn parses_count_wildcard() {
 fn semantic_analysis_checks_function_arguments() {
     let query = parse("MATCH (n) RETURN coalesce(n.name, missing.name)").unwrap();
     let report = analyze(&query);
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`missing`")));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`missing`"))
+    );
 }
 
 #[test]

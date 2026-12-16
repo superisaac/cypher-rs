@@ -1,4 +1,4 @@
-use cypher_rs_zk::{parse, plan, Plan, QueryOption};
+use cypher_rs_zk::{Plan, QueryOption, parse, plan};
 
 #[test]
 fn parses_profile_and_preserves_statement_options() {

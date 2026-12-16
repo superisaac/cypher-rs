@@ -1,6 +1,6 @@
-use cypher_rs_zk::admin::{execute_admin, AdminBackend, AdminExecutionError};
+use cypher_rs_zk::admin::{AdminBackend, AdminExecutionError, execute_admin};
 use cypher_rs_zk::ast::{AdminCommand, AdminCommandKind, Clause};
-use cypher_rs_zk::{parse, CypherType, Expr, Literal, QueryOption};
+use cypher_rs_zk::{CypherType, Expr, Literal, QueryOption, parse};
 
 #[test]
 fn parses_show_settings() {

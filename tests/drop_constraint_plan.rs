@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use cypher_rs_zk::{
-    estimate, optimize, output_columns, parse, plan, required_input_columns, CardinalityCostModel,
-    Expr, Plan,
+    CardinalityCostModel, Expr, Plan, estimate, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]
@@ -51,7 +51,9 @@ fn optimizer_cost_and_display_handle_drop_constraints() {
     let estimate = estimate(&logical, &CardinalityCostModel::default());
     assert_eq!(estimate.cardinality, 0.0);
     assert_eq!(estimate.cost, 1.0);
-    assert!(logical
-        .to_string()
-        .starts_with("DropNodeConstraint { variable: n, label: Person"));
+    assert!(
+        logical
+            .to_string()
+            .starts_with("DropNodeConstraint { variable: n, label: Person")
+    );
 }

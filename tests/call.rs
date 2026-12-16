@@ -100,9 +100,11 @@ fn semantic_analysis_checks_arguments_and_yield_predicate() {
 #[test]
 fn rejects_duplicate_call_yield_bindings_during_analysis() {
     let query = parse("CALL db.proc() YIELD value AS result, other AS result").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_YIELD_BINDING"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_YIELD_BINDING")
+    );
 }
 
 #[test]

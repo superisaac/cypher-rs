@@ -19,7 +19,9 @@ fn validates_clause_placement_inside_optional_subqueries() {
 #[test]
 fn rejects_duplicate_optional_subquery_outputs() {
     let query = parse("OPTIONAL CALL { RETURN 1 AS value, 2 AS value }").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_SUBQUERY_OUTPUT")
+    );
 }

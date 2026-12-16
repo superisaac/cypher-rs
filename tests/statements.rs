@@ -50,9 +50,11 @@ fn rejects_empty_statements() {
 fn semantic_bindings_do_not_leak_between_statements() {
     let query = parse("MATCH (n) RETURN n; RETURN n").unwrap();
     let report = analyze(&query);
-    assert!(report
-        .errors()
-        .any(|issue| { issue.code == "unbound-variable" && issue.message.contains("`n`") }));
+    assert!(
+        report
+            .errors()
+            .any(|issue| { issue.code == "unbound-variable" && issue.message.contains("`n`") })
+    );
 }
 
 #[test]

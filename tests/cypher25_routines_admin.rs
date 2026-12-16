@@ -1,8 +1,8 @@
-use cypher_rs_zk::admin::{execute_admin, AdminBackend};
+use cypher_rs_zk::admin::{AdminBackend, execute_admin};
 use cypher_rs_zk::ast::{
     AdminCommand, AdminCommandKind, Clause, RoutineExecutableBy, ShowFunctionCategory,
 };
-use cypher_rs_zk::{parse, QueryOption};
+use cypher_rs_zk::{QueryOption, parse};
 
 #[test]
 fn parses_show_routines() {

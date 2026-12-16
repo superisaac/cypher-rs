@@ -1,6 +1,6 @@
 //! Dispatch standalone administration commands to a database adapter.
 
-use crate::{analyze_with, AdminCommand, Clause, CypherType, Query, QueryOption, Schema, SemIssue};
+use crate::{AdminCommand, Clause, CypherType, Query, QueryOption, Schema, SemIssue, analyze_with};
 
 /// Executes administration commands in the backend's authorization context.
 pub trait AdminBackend {

@@ -73,9 +73,11 @@ fn foreach_iterator_is_local_to_its_body() {
     let query = parse("MATCH (n) FOREACH (x IN [1, 2] | SET n.value = x) RETURN x").unwrap();
     let report = analyze(&query);
 
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`x`")));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`x`"))
+    );
     assert!(!report.bindings.contains("x"));
 }
 
@@ -84,12 +86,16 @@ fn foreach_source_expression_uses_outer_scope() {
     let query = parse("MATCH (n) FOREACH (x IN missing | SET n.value = x) RETURN n").unwrap();
     let report = analyze(&query);
 
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`missing`")));
-    assert!(!report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`x`")));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`missing`"))
+    );
+    assert!(
+        !report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`x`"))
+    );
 }
 
 #[test]

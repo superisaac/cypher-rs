@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use cypher_rs_zk::{
-    estimate, optimize, output_columns, parse, plan, required_input_columns, CardinalityCostModel,
-    Plan,
+    CardinalityCostModel, Plan, estimate, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]
@@ -43,7 +43,9 @@ fn optimizer_cost_and_display_handle_create() {
     let estimate = estimate(&logical, &CardinalityCostModel::default());
     assert_eq!(estimate.cardinality, 1.0);
     assert!(estimate.cost > 0.0);
-    assert!(logical
-        .to_string()
-        .starts_with("Create { unique: true, patterns: 2 }"));
+    assert!(
+        logical
+            .to_string()
+            .starts_with("Create { unique: true, patterns: 2 }")
+    );
 }

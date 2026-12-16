@@ -1,11 +1,11 @@
-use cypher_rs_zk::admin::{execute_admin, AdminBackend, AdminExecutionError};
+use cypher_rs_zk::admin::{AdminBackend, AdminExecutionError, execute_admin};
 use cypher_rs_zk::ast::{
     AdminCommand, AdminCommandKind, Clause, DatabaseAccess, DatabaseAlterChanges,
     DatabaseAlterSettings, DatabaseCreateOptions, DatabaseCypherVersion, DatabaseDropAliases,
     DatabaseDropData, DatabaseOperation, DatabaseReplicaCount, DatabaseTarget, DatabaseTopology,
     DatabaseWait, ShowDatabaseTarget,
 };
-use cypher_rs_zk::{parse, plan, CypherType, QueryOption};
+use cypher_rs_zk::{CypherType, QueryOption, parse, plan};
 
 #[test]
 fn parses_database_lifecycle_commands() {
@@ -90,7 +90,10 @@ fn preserves_database_targets_and_wait_modes_through_dispatch() {
                         secondaries: None,
                     }),
                     default_language: Some(DatabaseCypherVersion::V25),
-                    options: vec![("txLogEnrichment".into(), cypher_rs_zk::Expr::Param("mode".into()))],
+                    options: vec![(
+                        "txLogEnrichment".into(),
+                        cypher_rs_zk::Expr::Param("mode".into()),
+                    )],
                 })),
             },
             DatabaseTarget::Parameter("db".into()),

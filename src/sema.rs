@@ -914,10 +914,10 @@ fn check_database_parameter(
     schema: &(impl Schema + ?Sized),
     issues: &mut Vec<SemIssue>,
 ) {
-    if let Some(ty) = schema.parameter_type(name) {
-        if !matches!(ty, CypherType::String | CypherType::Any) {
-            push_type_error("database name", "STRING", &ty.to_string(), issues);
-        }
+    if let Some(ty) = schema.parameter_type(name)
+        && !matches!(ty, CypherType::String | CypherType::Any)
+    {
+        push_type_error("database name", "STRING", &ty.to_string(), issues);
     }
 }
 
@@ -1570,10 +1570,9 @@ fn check_clause<S: Schema + ?Sized>(
                 if let Some(actual) = parameter
                     .as_deref()
                     .and_then(|name| schema.parameter_type(name))
+                    && !matches!(actual, CypherType::Integer | CypherType::Any)
                 {
-                    if !matches!(actual, CypherType::Integer | CypherType::Any) {
-                        push_type_error(context, "INTEGER", &actual.to_string(), issues);
-                    }
+                    push_type_error(context, "INTEGER", &actual.to_string(), issues);
                 }
             }
             if matches!(batch_size, Some(0)) {
@@ -2065,10 +2064,10 @@ fn check_database_topology<S: Schema + ?Sized>(
     ] {
         match count {
             Some(DatabaseReplicaCount::Parameter(name)) => {
-                if let Some(ty) = schema.parameter_type(name) {
-                    if !matches!(ty, CypherType::Integer | CypherType::Any) {
-                        push_type_error(role, "INTEGER", &ty.to_string(), issues);
-                    }
+                if let Some(ty) = schema.parameter_type(name)
+                    && !matches!(ty, CypherType::Integer | CypherType::Any)
+                {
+                    push_type_error(role, "INTEGER", &ty.to_string(), issues);
                 }
             }
             Some(DatabaseReplicaCount::Literal(value))
@@ -2158,17 +2157,16 @@ fn check_vector_setting<S: Schema + ?Sized>(
         }
         "vector.similarity_function" => {
             expect_type_with(value, &CypherType::String, key, schema, issues);
-            if let Expr::Literal(Literal::String(function)) = value {
-                if !["cosine", "euclidean"]
+            if let Expr::Literal(Literal::String(function)) = value
+                && !["cosine", "euclidean"]
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(function))
-                {
-                    index_option_error(
-                        "INVALID_VECTOR_SIMILARITY",
-                        format!("unsupported vector similarity function `{function}`"),
-                        issues,
-                    );
-                }
+            {
+                index_option_error(
+                    "INVALID_VECTOR_SIMILARITY",
+                    format!("unsupported vector similarity function `{function}`"),
+                    issues,
+                );
             }
         }
         "vector.quantization.enabled" => {
@@ -2356,16 +2354,13 @@ fn check_rel_pattern<S: Schema + ?Sized>(
         start: Some(start),
         end: Some(end),
     }) = r.range
+        && start > end
     {
-        if start > end {
-            issues.push(SemIssue {
-                severity: SemSeverity::Error,
-                code: "invalid-relationship-range",
-                message: format!(
-                    "relationship length lower bound {start} exceeds upper bound {end}"
-                ),
-            });
-        }
+        issues.push(SemIssue {
+            severity: SemSeverity::Error,
+            code: "invalid-relationship-range",
+            message: format!("relationship length lower bound {start} exceeds upper bound {end}"),
+        });
     }
     for ty in &r.types {
         if !schema.has_rel_type(ty) {
@@ -3303,7 +3298,7 @@ fn builtin_function_signatures(name: &str) -> Vec<FunctionSignature> {
             exact(vec![CypherType::Float], CypherType::Float),
         ]
     };
-    let signatures = match name.as_str() {
+    match name.as_str() {
         "count" => vec![one_any(CypherType::Integer)],
         "collect" => vec![one_any(CypherType::List(Box::new(CypherType::Any)))],
         "size" => vec![
@@ -3491,6 +3486,5 @@ fn builtin_function_signatures(name: &str) -> Vec<FunctionSignature> {
             ),
         ],
         _ => Vec::new(),
-    };
-    signatures
+    }
 }

@@ -156,11 +156,11 @@ fn rel_property_map_with_bound_var_lowers_to_filter_after_expand() {
             Plan::Filter { input: i2, pred } => {
                 assert!(matches!(*i2, Plan::Expand { .. }));
                 // pred is r.since = 2020
-                if let Expr::Binary { lhs, .. } = pred {
-                    if let Expr::Property { base, key } = *lhs {
-                        assert_eq!(key, "since");
-                        assert!(matches!(*base, Expr::Variable(v) if v == "r"));
-                    }
+                if let Expr::Binary { lhs, .. } = pred
+                    && let Expr::Property { base, key } = *lhs
+                {
+                    assert_eq!(key, "since");
+                    assert!(matches!(*base, Expr::Variable(v) if v == "r"));
                 }
             }
             other => panic!("expected Filter over Expand, got {other:?}"),
@@ -180,18 +180,13 @@ fn rel_property_map_without_bound_var_synthesizes_filter() {
         Plan::Project { input, .. } => match *input {
             Plan::Filter { input: i2, pred } => {
                 assert!(matches!(*i2, Plan::Expand { .. }));
-                if let Expr::Binary { lhs, .. } = pred {
-                    if let Expr::Property { base, key } = *lhs {
-                        assert_eq!(key, "since");
-                        match *base {
-                            Expr::Variable(v) => assert!(
-                                v.starts_with("__rel_"),
-                                "expected synthesized rel var, got {v}"
-                            ),
-                            other => panic!("expected Variable, got {other:?}"),
-                        }
-                    } else {
-                        panic!("expected Property lhs");
+                if let Expr::Binary { lhs, .. } = pred
+                    && let Expr::Property { base, key } = *lhs
+                {
+                    assert_eq!(key, "since");
+                    match *base {
+                        Expr::Variable(v) => assert!(v.starts_with("__rel_")),
+                        other => panic!("expected Variable, got {other:?}"),
                     }
                 } else {
                     panic!("expected Binary pred");
@@ -212,16 +207,16 @@ fn anonymous_node_with_property_map_synthesizes_filter() {
         Plan::Project { input, .. } => match *input {
             Plan::Filter { input: scan, pred } => {
                 assert!(matches!(*scan, Plan::Scan { .. }));
-                if let Expr::Binary { lhs, .. } = pred {
-                    if let Expr::Property { base, key } = *lhs {
-                        assert_eq!(key, "id");
-                        match *base {
-                            Expr::Variable(v) => assert!(
-                                v.starts_with("__node_"),
-                                "expected synthesized node var, got {v}"
-                            ),
-                            other => panic!("expected Variable, got {other:?}"),
-                        }
+                if let Expr::Binary { lhs, .. } = pred
+                    && let Expr::Property { base, key } = *lhs
+                {
+                    assert_eq!(key, "id");
+                    match *base {
+                        Expr::Variable(v) => assert!(
+                            v.starts_with("__node_"),
+                            "expected synthesized node var, got {v}"
+                        ),
+                        other => panic!("expected Variable, got {other:?}"),
                     }
                 }
             }

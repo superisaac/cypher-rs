@@ -84,12 +84,16 @@ fn semantic_analysis_requires_named_pattern_variables_to_be_bound() {
         .errors()
         .map(|issue| issue.message.clone())
         .collect::<Vec<_>>();
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("`missing_rel`")));
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("`missing_node`")));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("`missing_rel`"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("`missing_node`"))
+    );
     assert!(!messages.iter().any(|message| message.contains("`n`")));
 
     let query = parse("MATCH (n), (m), ()-[r]-() RETURN (n)-[r]->(m)").unwrap();

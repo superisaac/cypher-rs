@@ -82,9 +82,11 @@ fn planner_requires_return_only_for_composed_queries() {
 fn semantic_bindings_do_not_leak_between_union_branches() {
     let query = parse("MATCH (left) RETURN left UNION RETURN left").unwrap();
     let report = analyze(&query);
-    assert!(report
-        .errors()
-        .any(|issue| { issue.code == "unbound-variable" && issue.message.contains("`left`") }));
+    assert!(
+        report
+            .errors()
+            .any(|issue| { issue.code == "unbound-variable" && issue.message.contains("`left`") })
+    );
 }
 
 #[test]

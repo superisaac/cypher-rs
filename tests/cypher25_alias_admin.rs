@@ -1,8 +1,8 @@
-use cypher_rs_zk::admin::{execute_admin, AdminBackend, AdminExecutionError};
+use cypher_rs_zk::admin::{AdminBackend, AdminExecutionError, execute_admin};
 use cypher_rs_zk::ast::{
     AdminCommand, AdminCommandKind, Clause, DatabaseTarget, LocalAliasOperation,
 };
-use cypher_rs_zk::{parse, CypherType, Expr, QueryOption};
+use cypher_rs_zk::{CypherType, Expr, QueryOption, parse};
 
 #[test]
 fn parses_show_aliases() {
@@ -117,7 +117,10 @@ fn dispatches_local_alias_operations_and_validates_parameters() {
     ] {
         assert_eq!(
             execute_admin(&parse(source).unwrap(), &mut Backend),
-            Ok(AdminCommand::LocalAlias { name, operation: Box::new(operation) }),
+            Ok(AdminCommand::LocalAlias {
+                name,
+                operation: Box::new(operation)
+            }),
             "{source}"
         );
     }

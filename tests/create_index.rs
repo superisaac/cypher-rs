@@ -92,9 +92,11 @@ fn semantic_analysis_accepts_schema_commands_without_query_bindings() {
 #[test]
 fn rejects_duplicate_reference_index_properties_during_analysis() {
     let query = parse("CREATE INDEX ON :Person(name, name)").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_INDEX_PROPERTY"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_INDEX_PROPERTY")
+    );
 }
 
 #[test]

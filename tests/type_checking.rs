@@ -1,6 +1,6 @@
 use cypher_rs_zk::{
-    analyze, analyze_with, infer_expression_type, infer_expression_type_with, parse, Clause,
-    CypherType, Expr, FunctionSignature, Schema,
+    Clause, CypherType, Expr, FunctionSignature, Schema, analyze, analyze_with,
+    infer_expression_type, infer_expression_type_with, parse,
 };
 
 fn return_expr(source: &str) -> Expr {
@@ -217,11 +217,13 @@ fn schema_types_participate_in_operator_and_context_checks() {
             report.issues
         );
     }
-    assert!(!analyze_with(
-        &parse("MATCH (n) WHERE n.active RETURN n LIMIT $count").unwrap(),
-        &TypedSchema
-    )
-    .has_errors());
+    assert!(
+        !analyze_with(
+            &parse("MATCH (n) WHERE n.active RETURN n LIMIT $count").unwrap(),
+            &TypedSchema
+        )
+        .has_errors()
+    );
 }
 
 #[test]
@@ -235,11 +237,13 @@ fn validates_custom_function_signatures() {
         let report = analyze_with(&parse(source).unwrap(), &TypedSchema);
         assert!(report.has_errors(), "expected function error for {source}");
     }
-    assert!(!analyze_with(
-        &parse("RETURN app.score('x', 1), app.concat('a', 'b', 'c')").unwrap(),
-        &TypedSchema
-    )
-    .has_errors());
+    assert!(
+        !analyze_with(
+            &parse("RETURN app.score('x', 1), app.concat('a', 'b', 'c')").unwrap(),
+            &TypedSchema
+        )
+        .has_errors()
+    );
 }
 
 #[test]

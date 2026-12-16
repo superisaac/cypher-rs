@@ -38,9 +38,11 @@ fn fixed_relationship_has_no_range() {
 fn semantic_analysis_rejects_descending_range() {
     let query = parse("MATCH (a)-[:KNOWS*5..2]->(b) RETURN b").unwrap();
     let report = analyze(&query);
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "invalid-relationship-range"));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "invalid-relationship-range")
+    );
 }
 
 #[test]

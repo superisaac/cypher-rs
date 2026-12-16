@@ -33,7 +33,9 @@ fn let_is_not_accepted_as_an_unescaped_identifier() {
 #[test]
 fn rejects_duplicate_let_bindings_during_analysis() {
     let query = parse("LET 1 AS value, 2 AS value RETURN value").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_LET_BINDING"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_LET_BINDING")
+    );
 }

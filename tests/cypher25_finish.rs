@@ -1,7 +1,7 @@
 use cypher_rs_zk::ast::Clause;
 use cypher_rs_zk::{
-    analyze, estimate, optimize, output_columns, parse, plan, required_input_columns,
-    CardinalityCostModel, Plan,
+    CardinalityCostModel, Plan, analyze, estimate, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]

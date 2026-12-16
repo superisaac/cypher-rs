@@ -69,9 +69,11 @@ fn semantic_analysis_treats_parameters_as_bound_and_checks_schema() {
 
     let query = parse("MATCH (n:Missing $nodes)-[:BAD $rels]->(m) RETURN n, m").unwrap();
     let report = analyze_with(&query, &EmptySchema);
-    assert!(!report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable"));
+    assert!(
+        !report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable")
+    );
     let codes = report.errors().map(|issue| issue.code).collect::<Vec<_>>();
     assert!(codes.contains(&"unknown-label"));
     assert!(codes.contains(&"unknown-rel-type"));

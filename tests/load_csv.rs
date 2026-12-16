@@ -52,9 +52,11 @@ fn load_csv_binds_rows_but_not_its_own_url() {
     let report = analyze(&query);
 
     assert!(report.bindings.contains("row"));
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`row`")));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("`row`"))
+    );
 
     let query = parse("LOAD CSV FROM $source AS row RETURN row[0]").unwrap();
     assert!(!analyze(&query).has_errors());

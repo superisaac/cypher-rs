@@ -699,7 +699,7 @@ fn plan_branch_with_input(
             Clause::SchemaCommand(SchemaCommand::CreateNamedRelationshipConstraint { .. }) => {
                 return Err(PlanError::UnsupportedClause(
                     "named relationship constraint",
-                ))
+                ));
             }
             Clause::SchemaCommand(SchemaCommand::DropNamedConstraint { name, if_exists }) => {
                 plan = Plan::DropNamedConstraint {
@@ -966,14 +966,13 @@ fn plan_branch_with_input(
                                 expected_columns = columns;
                                 expected_names = names.clone();
                             }
-                            if let (Some(expected), Some(actual)) = (&expected_names, &names) {
-                                if expected.len() == actual.len()
-                                    && expected.iter().zip(actual).any(|(left, right)| {
-                                        left.is_some() && right.is_some() && left != right
-                                    })
-                                {
-                                    return Err(PlanError::ConditionalColumnNameMismatch);
-                                }
+                            if let (Some(expected), Some(actual)) = (&expected_names, &names)
+                                && expected.len() == actual.len()
+                                && expected.iter().zip(actual).any(|(left, right)| {
+                                    left.is_some() && right.is_some() && left != right
+                                })
+                            {
+                                return Err(PlanError::ConditionalColumnNameMismatch);
                             }
                             if transaction_imports.is_some() && columns.is_some() {
                                 let bindings = crate::prune::output_columns(&plan);
@@ -1003,27 +1002,25 @@ fn plan_branch_with_input(
                                     });
                                 }
                                 if let (Some(expected), Some(actual)) = (expected_columns, columns)
+                                    && expected != actual
                                 {
-                                    if expected != actual {
-                                        return Err(PlanError::ConditionalColumnCountMismatch {
-                                            expected,
-                                            actual,
-                                        });
-                                    }
+                                    return Err(PlanError::ConditionalColumnCountMismatch {
+                                        expected,
+                                        actual,
+                                    });
                                 }
-                                if let (Some(expected), Some(actual)) = (&expected_names, &names) {
-                                    if expected.len() == actual.len()
-                                        && expected.iter().zip(actual).any(|(left, right)| {
-                                            left.is_some() && right.is_some() && left != right
-                                        })
-                                    {
-                                        return Err(PlanError::ConditionalColumnNameMismatch);
-                                    }
+                                if let (Some(expected), Some(actual)) = (&expected_names, &names)
+                                    && expected.len() == actual.len()
+                                    && expected.iter().zip(actual).any(|(left, right)| {
+                                        left.is_some() && right.is_some() && left != right
+                                    })
+                                {
+                                    return Err(PlanError::ConditionalColumnNameMismatch);
                                 }
-                                if let Some(expected) = &expected_bindings {
-                                    if crate::prune::output_columns(&plan) != *expected {
-                                        return Err(PlanError::ConditionalColumnNameMismatch);
-                                    }
+                                if let Some(expected) = &expected_bindings
+                                    && crate::prune::output_columns(&plan) != *expected
+                                {
+                                    return Err(PlanError::ConditionalColumnNameMismatch);
                                 }
                                 Ok(Box::new(plan))
                             },
@@ -1179,10 +1176,10 @@ fn plan_branch_with_input(
                 } else {
                     HashSet::new()
                 };
-                if let Some(status) = status_variable {
-                    if !output.insert(status.clone()) {
-                        return Err(PlanError::TransactionOutputConflict(status.clone()));
-                    }
+                if let Some(status) = status_variable
+                    && !output.insert(status.clone())
+                {
+                    return Err(PlanError::TransactionOutputConflict(status.clone()));
                 }
                 if let Some(column) = output.intersection(&visible_bindings).min() {
                     return Err(PlanError::TransactionOutputConflict(column.clone()));
@@ -1888,18 +1885,69 @@ fn write_plan(plan: &Plan, f: &mut fmt::Formatter<'_>, depth: usize, root: bool)
             writeln!(f, "Use {{ graph: {graph:?} }}")?;
             write_plan(input, f, depth + 1, false)?;
         }
-        Plan::Next { input } => { writeln!(f, "Next")?; write_plan(input, f, depth + 1, false)?; }
+        Plan::Next { input } => {
+            writeln!(f, "Next")?;
+            write_plan(input, f, depth + 1, false)?;
+        }
         Plan::Finish { input } => {
             writeln!(f, "Finish")?;
             write_plan(input, f, depth + 1, false)?;
         }
-        Plan::CreateNamedIndex { name, variable, label, properties, kind, if_not_exists, options } => writeln!(f, "CreateNamedIndex {{ name: {name}, variable: {variable}, label: {label}, properties: {properties:?}, kind: {kind:?}, if_not_exists: {if_not_exists}, options: {options:?} }}")?,
-        Plan::Insert { input, patterns } => { writeln!(f, "Insert {{ patterns: {} }}", patterns.len())?; write_plan(input, f, depth + 1, false)?; }
-        Plan::Replace { input, patterns } => { writeln!(f, "Replace {{ patterns: {} }}", patterns.len())?; write_plan(input, f, depth + 1, false)?; }
-        Plan::CreateVectorIndex { name, variable, label, property, dimensions, similarity_function, if_not_exists, options } => writeln!(f, "CreateVectorIndex {{ name: {name}, variable: {variable}, label: {label}, property: {property}, dimensions: {dimensions:?}, similarity_function: {similarity_function:?}, if_not_exists: {if_not_exists}, options: {options:?} }}")?,
-        Plan::CreateNamedNodeConstraint { name, variable, label, property, mode } => writeln!(f, "CreateNamedNodeConstraint {{ name: {name}, variable: {variable}, label: {label}, property: {property}, mode: {mode:?} }}")?,
-        Plan::DropNamedConstraint { name, if_exists } => writeln!(f, "DropNamedConstraint {{ name: {name}, if_exists: {if_exists} }}")?,
-        Plan::DropNamedIndex { name, kind, if_exists } => writeln!(f, "DropNamedIndex {{ name: {name}, kind: {kind:?}, if_exists: {if_exists} }}")?,
+        Plan::CreateNamedIndex {
+            name,
+            variable,
+            label,
+            properties,
+            kind,
+            if_not_exists,
+            options,
+        } => writeln!(
+            f,
+            "CreateNamedIndex {{ name: {name}, variable: {variable}, label: {label}, properties: {properties:?}, kind: {kind:?}, if_not_exists: {if_not_exists}, options: {options:?} }}"
+        )?,
+        Plan::Insert { input, patterns } => {
+            writeln!(f, "Insert {{ patterns: {} }}", patterns.len())?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::Replace { input, patterns } => {
+            writeln!(f, "Replace {{ patterns: {} }}", patterns.len())?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::CreateVectorIndex {
+            name,
+            variable,
+            label,
+            property,
+            dimensions,
+            similarity_function,
+            if_not_exists,
+            options,
+        } => writeln!(
+            f,
+            "CreateVectorIndex {{ name: {name}, variable: {variable}, label: {label}, property: {property}, dimensions: {dimensions:?}, similarity_function: {similarity_function:?}, if_not_exists: {if_not_exists}, options: {options:?} }}"
+        )?,
+        Plan::CreateNamedNodeConstraint {
+            name,
+            variable,
+            label,
+            property,
+            mode,
+        } => writeln!(
+            f,
+            "CreateNamedNodeConstraint {{ name: {name}, variable: {variable}, label: {label}, property: {property}, mode: {mode:?} }}"
+        )?,
+        Plan::DropNamedConstraint { name, if_exists } => writeln!(
+            f,
+            "DropNamedConstraint {{ name: {name}, if_exists: {if_exists} }}"
+        )?,
+        Plan::DropNamedIndex {
+            name,
+            kind,
+            if_exists,
+        } => writeln!(
+            f,
+            "DropNamedIndex {{ name: {name}, kind: {kind:?}, if_exists: {if_exists} }}"
+        )?,
     }
     Ok(())
 }

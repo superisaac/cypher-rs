@@ -1,8 +1,8 @@
-use cypher_rs_zk::cost::{estimate_cost, CardinalityCostModel};
-use cypher_rs_zk::index::{execute_index, IndexBackend, IndexExecutionError};
-use cypher_rs_zk::plan::{plan, IndexKind, Plan};
+use cypher_rs_zk::cost::{CardinalityCostModel, estimate_cost};
+use cypher_rs_zk::index::{IndexBackend, IndexExecutionError, execute_index};
+use cypher_rs_zk::plan::{IndexKind, Plan, plan};
 use cypher_rs_zk::prune::required_input_columns;
-use cypher_rs_zk::{analyze, optimize, parse, Expr, NamedIndexKind};
+use cypher_rs_zk::{Expr, NamedIndexKind, analyze, optimize, parse};
 use std::collections::HashSet;
 
 #[test]
@@ -35,10 +35,12 @@ fn modern_index_plan_display_names_kind() {
         ),
     ];
     for (source, kind) in cases {
-        assert!(plan(&parse(source).unwrap())
-            .unwrap()
-            .to_string()
-            .contains(kind));
+        assert!(
+            plan(&parse(source).unwrap())
+                .unwrap()
+                .to_string()
+                .contains(kind)
+        );
     }
 }
 

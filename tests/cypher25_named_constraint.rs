@@ -1,6 +1,6 @@
 use cypher_rs_zk::ast::{Clause, NamedConstraintMode, SchemaCommand};
 use cypher_rs_zk::parse;
-use cypher_rs_zk::plan::{plan, Plan};
+use cypher_rs_zk::plan::{Plan, plan};
 
 #[test]
 fn parses_named_unique_constraint() {

@@ -1,4 +1,4 @@
-use cypher_rs_zk::{analyze, parse, plan, Clause, Expr, Literal, Plan, StartEntity, StartLookup};
+use cypher_rs_zk::{Clause, Expr, Literal, Plan, StartEntity, StartLookup, analyze, parse, plan};
 
 fn start_clause(source: &str) -> cypher_rs_zk::StartClause {
     let query = parse(source).unwrap();

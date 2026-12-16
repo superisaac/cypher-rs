@@ -1,5 +1,5 @@
-use pest::iterators::Pair;
 use pest::Parser as _;
+use pest::iterators::Pair;
 use pest_derive::Parser;
 
 use crate::ast::*;
@@ -304,7 +304,7 @@ fn walk_admin_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
                                     _ => {
                                         return Err(ParseError::Unexpected(
                                             "missing SHOW ROLES details".into(),
-                                        ))
+                                        ));
                                     }
                                 },
                             );
@@ -499,16 +499,16 @@ fn walk_admin_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
         );
         let mut yield_columns = visible_columns.clone();
         yield_columns.extend(yields.iter().map(|item| item.field.clone()));
-        if let Some(projection) = &projection {
-            if projection.items.iter().any(|item| {
+        if let Some(projection) = &projection
+            && projection.items.iter().any(|item| {
                 let mut names = Vec::new();
                 collect_expr_variables(&item.expr, &mut names);
                 names.iter().any(|name| !visible_columns.contains(name))
-            }) {
-                return Err(ParseError::Unexpected(
-                    "SHOW RETURN: unknown result column".into(),
-                ));
-            }
+            })
+        {
+            return Err(ParseError::Unexpected(
+                "SHOW RETURN: unknown result column".into(),
+            ));
         }
         if let Some(predicate) = &predicate {
             let mut names = Vec::new();
@@ -556,7 +556,7 @@ fn walk_admin_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
                 "unbound-variable" => {
                     return Err(ParseError::Unexpected(
                         "SHOW ORDER BY: unknown result column".into(),
-                    ))
+                    ));
                 }
                 "INVALID_SHOW_ORDER_AGGREGATION" => {
                     return Err(ParseError::Unexpected(issue.message));
@@ -719,12 +719,12 @@ fn walk_alias_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
                     Rule::alias_target => {
                         return Err(ParseError::Unexpected(
                             "duplicate alias TARGET clause".into(),
-                        ))
+                        ));
                     }
                     Rule::alias_properties => {
                         return Err(ParseError::Unexpected(
                             "duplicate alias PROPERTIES clause".into(),
-                        ))
+                        ));
                     }
                     rule => return Err(unexpected("ALTER ALIAS option", rule)),
                 }
@@ -913,7 +913,7 @@ fn walk_alter_database(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
                     _ => {
                         return Err(ParseError::Unexpected(
                             "missing database access mode".into(),
-                        ))
+                        ));
                     }
                 };
                 if settings.access.replace(access).is_some() {
@@ -1108,12 +1108,12 @@ fn walk_cypher_option(pair: Pair<Rule>) -> Result<QueryOption, ParseError> {
             _ => {}
         }
     }
-    if let Some(version) = &version {
-        if !matches!(cypher_major_version(version), Some(3 | 4 | 5 | 25)) {
-            return Err(ParseError::Unexpected(format!(
-                "unsupported CYPHER version `{version}`"
-            )));
-        }
+    if let Some(version) = &version
+        && !matches!(cypher_major_version(version), Some(3 | 4 | 5 | 25))
+    {
+        return Err(ParseError::Unexpected(format!(
+            "unsupported CYPHER version `{version}`"
+        )));
     }
     let mut setting_keys = std::collections::HashSet::new();
     for (key, _) in &settings {
@@ -1211,8 +1211,10 @@ fn walk_named_index_command(pair: Pair<Rule>) -> Result<SchemaCommand, ParseErro
     };
     let properties = || {
         names[3..]
-            .chunks_exact(2)
-            .map(property)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|reference| property(reference))
             .collect::<Result<Vec<_>, _>>()
     };
     match rule {
@@ -1623,7 +1625,7 @@ fn walk_start_point(pair: Pair<Rule>) -> Result<StartPoint, ParseError> {
                 _ => {
                     return Err(ParseError::Unexpected(
                         "START: malformed index lookup".into(),
-                    ))
+                    ));
                 }
             }
         }
@@ -1717,7 +1719,7 @@ fn validate_next_projection(clauses: &[Clause]) -> Result<(), ParseError> {
                     item.alias.is_none() && !matches!(item.expr, Expr::Variable(_))
                 }) =>
             {
-                return Err(placement_error("RETURN before NEXT requires named columns"))
+                return Err(placement_error("RETURN before NEXT requires named columns"));
             }
             Clause::QueryBlock(clauses) => {
                 for branch in final_query_branches(clauses) {
@@ -1844,10 +1846,9 @@ fn validate_segment_placement(clauses: &[Clause]) -> Result<(), ParseError> {
     if let Some(index) = clauses
         .iter()
         .position(|clause| matches!(clause, Clause::Finish))
+        && index + 1 != clauses.len()
     {
-        if index + 1 != clauses.len() {
-            return Err(placement_error("FINISH must be the final clause"));
-        }
+        return Err(placement_error("FINISH must be the final clause"));
     }
 
     Ok(())
@@ -2168,13 +2169,13 @@ fn walk_call(pair: Pair<Rule>) -> Result<CallClause, ParseError> {
                 }
             }
             Rule::yield_body => {
-                if let Some(body) = inner.into_inner().next() {
-                    if body.as_rule() == Rule::yield_items {
-                        yields = body
-                            .into_inner()
-                            .map(walk_yield_item)
-                            .collect::<Result<Vec<_>, _>>()?;
-                    }
+                if let Some(body) = inner.into_inner().next()
+                    && body.as_rule() == Rule::yield_items
+                {
+                    yields = body
+                        .into_inner()
+                        .map(walk_yield_item)
+                        .collect::<Result<Vec<_>, _>>()?;
                 }
             }
             Rule::expr => predicate = Some(walk_expr(inner)?),

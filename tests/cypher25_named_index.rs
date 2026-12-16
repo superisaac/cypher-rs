@@ -1,5 +1,5 @@
 use cypher_rs_zk::ast::{Clause, NamedIndexKind, SchemaCommand};
-use cypher_rs_zk::plan::{plan, Plan};
+use cypher_rs_zk::plan::{Plan, plan};
 use cypher_rs_zk::{analyze, parse};
 
 #[test]
@@ -31,9 +31,11 @@ fn parses_composite_named_indexes() {
 #[test]
 fn rejects_duplicate_named_index_properties_during_analysis() {
     let query = parse("CREATE INDEX user_name FOR (n:User) ON (n.name, n.name)").unwrap();
-    assert!(analyze(&query)
-        .errors()
-        .any(|issue| issue.code == "DUPLICATE_INDEX_PROPERTY"));
+    assert!(
+        analyze(&query)
+            .errors()
+            .any(|issue| issue.code == "DUPLICATE_INDEX_PROPERTY")
+    );
 }
 
 #[test]

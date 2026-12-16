@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use cypher_rs_zk::{
-    estimate, optimize, output_columns, parse, plan, required_input_columns, CardinalityCostModel,
-    Plan,
+    CardinalityCostModel, Plan, estimate, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]
@@ -46,7 +46,9 @@ fn optimizer_cost_and_display_handle_delete() {
     let estimate = estimate(&logical, &CardinalityCostModel::default());
     assert_eq!(estimate.cardinality, 10_000.0);
     assert_eq!(estimate.cost, 20_000.0);
-    assert!(logical
-        .to_string()
-        .starts_with("Delete { detach: true, expressions: 1 }"));
+    assert!(
+        logical
+            .to_string()
+            .starts_with("Delete { detach: true, expressions: 1 }")
+    );
 }

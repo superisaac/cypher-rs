@@ -96,15 +96,21 @@ fn semantic_analysis_checks_hint_bindings_and_labels() {
         parse("MATCH (n:Person) USING INDEX missing:Unknown(name) USING JOIN ON n, other RETURN n")
             .unwrap();
     let report = analyze_with(&query, &PersonSchema);
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unknown-label" && issue.message.contains("Unknown")));
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("missing")));
-    assert!(report
-        .errors()
-        .any(|issue| issue.code == "unbound-variable" && issue.message.contains("other")));
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unknown-label" && issue.message.contains("Unknown"))
+    );
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("missing"))
+    );
+    assert!(
+        report
+            .errors()
+            .any(|issue| issue.code == "unbound-variable" && issue.message.contains("other"))
+    );
 }
 
 #[test]

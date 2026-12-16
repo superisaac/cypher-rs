@@ -1,9 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -574,13 +574,13 @@ where
                     .min_by_key(|(_, (ready_at, _))| *ready_at)
                     .map(|(position, (ready_at, _))| (position, *ready_at));
                 if !stop.is_stopped() && active < settings.concurrency {
-                    if let Some((position, ready_at)) = next_retry {
-                        if Instant::now() >= ready_at {
-                            let (_, resume) = retries.swap_remove(position);
-                            active += 1;
-                            let _ = resume.send(());
-                            continue;
-                        }
+                    if let Some((position, ready_at)) = next_retry
+                        && Instant::now() >= ready_at
+                    {
+                        let (_, resume) = retries.swap_remove(position);
+                        active += 1;
+                        let _ = resume.send(());
+                        continue;
                     }
                     // Bound the number of parked workers while still letting
                     // independent batches use slots freed during backoff.
@@ -791,7 +791,7 @@ where
                                 transaction_id: Some(id),
                                 error_message: None,
                             },
-                        })
+                        });
                     }
                     Err(error) => {
                         if let Err(rollback_error) = worker.rollback() {

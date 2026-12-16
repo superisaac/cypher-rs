@@ -86,7 +86,9 @@ pub enum ExecutionError<E> {
     InvalidTransactionOption(String),
     #[error("transaction subqueries require an implicit outer transaction")]
     ExplicitTransaction,
-    #[error("transaction subqueries cannot start batches when the outer transaction has uncommitted writes")]
+    #[error(
+        "transaction subqueries cannot start batches when the outer transaction has uncommitted writes"
+    )]
     OuterTransactionHasWrites,
     #[error("transaction subqueries cannot run inside an inner transaction")]
     NestedTransaction,
@@ -94,7 +96,9 @@ pub enum ExecutionError<E> {
     TransactionCancelled,
     #[error("batch worker failed: {0}")]
     BatchWorker(String),
-    #[error("inner transaction `{transaction_id}` failed ({cause}) and rollback failed ({rollback_error})")]
+    #[error(
+        "inner transaction `{transaction_id}` failed ({cause}) and rollback failed ({rollback_error})"
+    )]
     Rollback {
         transaction_id: String,
         #[source]

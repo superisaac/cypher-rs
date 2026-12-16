@@ -68,12 +68,16 @@ fn semantic_analysis_checks_every_argument() {
         .errors()
         .map(|issue| issue.message.clone())
         .collect::<Vec<_>>();
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("`missing_low`")));
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("`missing_high`")));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("`missing_low`"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("`missing_high`"))
+    );
 }
 
 #[test]

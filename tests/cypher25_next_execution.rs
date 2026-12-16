@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use cypher_rs_zk::execution::{execute, ExecutionContext, ExecutionError, QueryBackend};
+use cypher_rs_zk::execution::{ExecutionContext, ExecutionError, QueryBackend, execute};
 use cypher_rs_zk::{
-    analyze, optimize, parse, plan, BinOp, Expr, FunctionArguments, Literal, Plan, SubqueryImports,
+    BinOp, Expr, FunctionArguments, Literal, Plan, SubqueryImports, analyze, optimize, parse, plan,
 };
 
 type Row = BTreeMap<String, i64>;
@@ -56,16 +56,15 @@ impl QueryBackend for Backend {
                 exprs,
             } => {
                 let rows = context.execute(input, self)?;
-                if let [expr] = exprs.as_slice() {
-                    if matches!(&expr.expr, Expr::FunctionCall {
+                if let [expr] = exprs.as_slice()
+                    && matches!(&expr.expr, Expr::FunctionCall {
                         name, arguments: FunctionArguments::Wildcard, ..
                     } if name == "count")
-                    {
-                        return Ok(vec![Row::from([(
-                            expr.alias.clone().unwrap(),
-                            rows.len() as i64,
-                        )])]);
-                    }
+                {
+                    return Ok(vec![Row::from([(
+                        expr.alias.clone().unwrap(),
+                        rows.len() as i64,
+                    )])]);
                 }
                 Ok(rows
                     .into_iter()
@@ -215,12 +214,16 @@ fn empty_results_and_unit_segments_have_different_cardinalities() {
     ] {
         assert_eq!(values(run(source, &mut backend), "n"), [1], "{source}");
     }
-    assert!(run("RETURN 2 AS n NEXT CREATE (:Probe)", &mut backend)
-        .unwrap()
-        .is_empty());
-    assert!(run("CREATE (:Probe) FINISH", &mut backend)
-        .unwrap()
-        .is_empty());
+    assert!(
+        run("RETURN 2 AS n NEXT CREATE (:Probe)", &mut backend)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        run("CREATE (:Probe) FINISH", &mut backend)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(backend.writes, [0, 2, 0]);
 }
 

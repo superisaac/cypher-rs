@@ -1,5 +1,5 @@
 use cypher_rs_zk::ast::{Clause, Expr, SchemaCommand};
-use cypher_rs_zk::plan::{plan, Plan};
+use cypher_rs_zk::plan::{Plan, plan};
 use cypher_rs_zk::{analyze, parse};
 
 #[test]
@@ -58,17 +58,21 @@ fn vector_index_options_are_validated() {
     let zero =
         parse("CREATE VECTOR INDEX embedding FOR (n:Doc) ON (n.vector) OPTIONS { DIMENSIONS: 0 }")
             .unwrap();
-    assert!(analyze(&zero)
-        .errors()
-        .any(|issue| issue.code == "INVALID_VECTOR_DIMENSIONS"));
+    assert!(
+        analyze(&zero)
+            .errors()
+            .any(|issue| issue.code == "INVALID_VECTOR_DIMENSIONS")
+    );
 
     let unknown = parse(
         "CREATE VECTOR INDEX embedding FOR (n:Doc) ON (n.vector) OPTIONS { DIMENSIONS: 8, SIMILARITY_FUNCTION: manhattan }",
     )
     .unwrap();
-    assert!(analyze(&unknown)
-        .errors()
-        .any(|issue| issue.code == "INVALID_VECTOR_SIMILARITY"));
+    assert!(
+        analyze(&unknown)
+            .errors()
+            .any(|issue| issue.code == "INVALID_VECTOR_SIMILARITY")
+    );
 }
 
 #[test]

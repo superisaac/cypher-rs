@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use cypher_rs_zk::{
-    estimate, optimize, output_columns, parse, plan, required_input_columns, CardinalityCostModel,
-    Plan,
+    CardinalityCostModel, Plan, estimate, optimize, output_columns, parse, plan,
+    required_input_columns,
 };
 
 #[test]

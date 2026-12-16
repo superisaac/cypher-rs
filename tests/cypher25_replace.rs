@@ -1,5 +1,5 @@
 use cypher_rs_zk::ast::Clause;
-use cypher_rs_zk::cost::{estimate_cost, CardinalityCostModel};
+use cypher_rs_zk::cost::{CardinalityCostModel, estimate_cost};
 use cypher_rs_zk::plan::Plan;
 use cypher_rs_zk::prune::required_input_columns;
 use cypher_rs_zk::{analyze, parse, plan};
