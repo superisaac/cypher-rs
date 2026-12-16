@@ -22,6 +22,12 @@ more precise metadata.
 No known parsed operations remain without logical-plan representation in the
 tracked reference scope.
 
+Cypher 25 query, schema, and management syntax tracked in `docs/cypher25.md`
+is implemented through parsing, AST construction, semantic analysis, and the
+storage-agnostic logical-plan boundary. Physical execution, transaction
+coordination, storage changes, and management side effects remain the
+responsibility of external adapters.
+
 ## Suggested Implementation Order
 
 1. [x] Function calls and aggregates (completed 2026-07-25; parser, AST,

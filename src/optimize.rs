@@ -227,7 +227,67 @@ fn descend(plan: Plan) -> Plan {
             right: Box::new(pass(*right)),
             all,
         },
+        Plan::Conditional {
+            input,
+            branches,
+            else_branch,
+        } => Plan::Conditional {
+            input: Box::new(pass(*input)),
+            branches: branches
+                .into_iter()
+                .map(|(predicate, plan)| (predicate, Box::new(pass(*plan))))
+                .collect(),
+            else_branch: else_branch.map(|plan| Box::new(pass(*plan))),
+        },
+        Plan::Subquery { input, subquery } => Plan::Subquery {
+            input: Box::new(pass(*input)),
+            subquery: Box::new(pass(*subquery)),
+        },
+        Plan::SubqueryScope { input, imports } => Plan::SubqueryScope {
+            input: Box::new(pass(*input)),
+            imports,
+        },
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            concurrent,
+            batch_size,
+            batch_size_parameter,
+            concurrency,
+            concurrency_parameter,
+            on_error,
+            status_variable,
+            disjoint,
+        } => Plan::SubqueryInTransactions {
+            input: Box::new(pass(*input)),
+            subquery: Box::new(pass(*subquery)),
+            returns_rows,
+            concurrent,
+            batch_size,
+            batch_size_parameter,
+            concurrency,
+            concurrency_parameter,
+            on_error,
+            status_variable,
+            disjoint,
+        },
+        Plan::Use { input, graph } => Plan::Use {
+            input: Box::new(pass(*input)),
+            graph,
+        },
+        Plan::Next { input } => Plan::Next {
+            input: Box::new(pass(*input)),
+        },
+        Plan::NextUnion { input, union } => Plan::NextUnion {
+            input: Box::new(pass(*input)),
+            union: Box::new(pass(*union)),
+        },
+        Plan::Finish { input } => Plan::Finish {
+            input: Box::new(pass(*input)),
+        },
         leaf @ (Plan::Empty
+        | Plan::SegmentInput { .. }
         | Plan::Scan { .. }
         | Plan::CreateIndex { .. }
         | Plan::DropIndex { .. }
@@ -235,6 +295,18 @@ fn descend(plan: Plan) -> Plan {
         | Plan::CreateRelationshipConstraint { .. }
         | Plan::DropNodeConstraint { .. }
         | Plan::DropRelationshipConstraint { .. }) => leaf,
+        leaf @ (Plan::CreateNamedIndex { .. } | Plan::DropNamedIndex { .. }) => leaf,
+        leaf @ Plan::CreateNamedNodeConstraint { .. } => leaf,
+        Plan::Insert { input, patterns } => Plan::Insert {
+            input: Box::new(pass(*input)),
+            patterns,
+        },
+        Plan::Replace { input, patterns } => Plan::Replace {
+            input: Box::new(pass(*input)),
+            patterns,
+        },
+        leaf @ Plan::DropNamedConstraint { .. } => leaf,
+        leaf @ Plan::CreateVectorIndex { .. } => leaf,
     }
 }
 
@@ -584,6 +656,7 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<String>) {
                 walk_expr(v, out);
             }
         }
+        Expr::Subquery { .. } => {}
         Expr::Literal(_) | Expr::Param(_) => {}
     }
 }
@@ -727,7 +800,9 @@ fn walk_bound(plan: &Plan, out: &mut HashSet<String>) {
         }
         Plan::Create {
             input, patterns, ..
-        } => {
+        }
+        | Plan::Insert { input, patterns }
+        | Plan::Replace { input, patterns } => {
             walk_bound(input, out);
             for pattern in patterns {
                 insert_pattern_bindings(pattern, out);
@@ -757,5 +832,43 @@ fn walk_bound(plan: &Plan, out: &mut HashSet<String>) {
             walk_bound(left, out);
             walk_bound(right, out);
         }
+        Plan::Conditional {
+            branches,
+            else_branch,
+            ..
+        } => {
+            for (_, branch) in branches {
+                walk_bound(branch, out);
+            }
+            if let Some(branch) = else_branch {
+                walk_bound(branch, out);
+            }
+        }
+        Plan::Subquery { input, subquery } => {
+            walk_bound(input, out);
+            walk_bound(subquery, out);
+        }
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            status_variable,
+            ..
+        } => {
+            walk_bound(input, out);
+            if *returns_rows {
+                walk_bound(subquery, out);
+            }
+            out.extend(status_variable.iter().cloned());
+        }
+        Plan::Use { input, .. } => walk_bound(input, out),
+        Plan::Next { input } | Plan::SubqueryScope { input, .. } => walk_bound(input, out),
+        Plan::NextUnion { union, .. } => walk_bound(union, out),
+        Plan::SegmentInput { columns } => out.extend(columns.iter().cloned()),
+        Plan::Finish { .. } => {}
+        Plan::CreateNamedIndex { .. } | Plan::DropNamedIndex { .. } => {}
+        Plan::CreateNamedNodeConstraint { .. } => {}
+        Plan::DropNamedConstraint { .. } => {}
+        Plan::CreateVectorIndex { .. } => {}
     }
 }

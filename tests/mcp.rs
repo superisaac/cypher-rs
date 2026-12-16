@@ -182,6 +182,18 @@ fn parse_reports_query_option_count() {
 }
 
 #[test]
+fn parse_admin_command_returns_structured_ast_counts() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "SHOW DATABASES YIELD name" }),
+    );
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["statement_count"], 1);
+    assert_eq!(v["clause_count"], 1);
+    assert!(v["ast"].as_str().unwrap().contains("ShowWithYield"));
+}
+
+#[test]
 fn parse_bad_syntax_returns_ok_false_with_error() {
     let v = call_text("cypher_parse", json!({ "query": Q_BAD_SYNTAX }));
     assert_eq!(v["ok"], false);
@@ -194,6 +206,279 @@ fn validate_clean_query_returns_valid_true() {
     assert_eq!(v["valid"], true);
     assert_eq!(v["parse_ok"], true);
     assert_eq!(v["analyze_ok"], true);
+}
+
+#[test]
+fn validate_cypher25_let_returns_valid_true() {
+    let v = call_text(
+        "cypher_validate",
+        json!({ "query": "CYPHER 25 LET 1 AS value RETURN value" }),
+    );
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["parse_ok"], true);
+    assert_eq!(v["analyze_ok"], true);
+}
+
+#[test]
+fn plan_cypher25_when_returns_conditional_tree() {
+    let v = call_text(
+        "cypher_plan",
+        json!({ "query": "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2" }),
+    );
+    assert!(v["plan"].as_str().unwrap().contains("Conditional"));
+}
+
+#[test]
+fn parse_cypher25_subquery_returns_subquery_ast() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "CYPHER 25 CALL { MATCH (n) RETURN n }" }),
+    );
+    assert_eq!(v["ok"], true);
+    assert!(v["ast"].as_str().unwrap().contains("Subquery"));
+}
+
+#[test]
+fn parse_modern_schema_command_returns_structured_ast() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "CREATE VECTOR INDEX embedding FOR (n:Doc) ON (n.vector) OPTIONS { DIMENSIONS: 8 }" }),
+    );
+    assert_eq!(v["ok"], true);
+    assert!(v["ast"].as_str().unwrap().contains("CreateVectorIndex"));
+}
+
+#[test]
+fn validate_old_cypher_version_rejects_cypher25_syntax() {
+    let v = call_text(
+        "cypher_validate",
+        json!({ "query": "CYPHER 5 WHEN true THEN RETURN 1" }),
+    );
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["parse_ok"], false);
+    assert!(!v["errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn analyze_cypher25_let_returns_binding() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "CYPHER 25 LET 1 AS value RETURN value" }),
+    );
+    assert!(v["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|binding| binding == "value"));
+    assert!(v["issues"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn analyze_cypher25_when_reports_predicate_diagnostic() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "CYPHER 25 WHEN 1 THEN RETURN 1" }),
+    );
+    assert!(!v["issues"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cypher25_when_supports_cost_and_columns_tools() {
+    let query = "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2";
+    let cost = call_text("cypher_cost", json!({ "query": query }));
+    assert!(cost["cost"].as_f64().unwrap() >= 0.0);
+    let columns = call_text("cypher_columns", json!({ "query": query }));
+    assert!(columns["output_columns"].is_array());
+}
+
+#[test]
+fn cypher25_when_supports_optimize_tool() {
+    let v = call_text(
+        "cypher_optimize",
+        json!({ "query": "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2" }),
+    );
+    assert!(v["before"].as_str().unwrap().contains("Conditional"));
+    assert!(v["after"].as_str().unwrap().contains("Conditional"));
+}
+
+#[test]
+fn cypher25_when_supports_explain_pipeline() {
+    let v = call_text(
+        "cypher_explain",
+        json!({ "query": "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2" }),
+    );
+    assert_eq!(v["parse"]["ok"], true);
+    assert!(v["analyze"]["issues"].as_array().unwrap().is_empty());
+    assert!(v["plan"].as_str().unwrap().contains("Conditional"));
+    assert!(v["optimized_plan"]
+        .as_str()
+        .unwrap()
+        .contains("Conditional"));
+    assert!(v["cost"]["cost"].as_f64().unwrap() >= 0.0);
+}
+
+#[test]
+fn mcp_plan_reports_management_boundary() {
+    let response = call("cypher_plan", json!({ "query": "SHOW DATABASES" }));
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("administration"));
+}
+
+#[test]
+fn validate_invalid_vector_options_reports_semantic_error() {
+    let v = call_text(
+        "cypher_validate",
+        json!({ "query": "CREATE VECTOR INDEX embedding FOR (n:Doc) ON (n.vector) OPTIONS { DIMENSIONS: 0 }" }),
+    );
+    assert_eq!(v["parse_ok"], true);
+    assert_eq!(v["analyze_ok"], false);
+    assert!(v["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|error| error["code"] == "INVALID_VECTOR_DIMENSIONS"));
+}
+
+#[test]
+fn parse_duplicate_cypher_settings_reports_error() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "CYPHER runtime=slotted RUNTIME=interpreted RETURN 1" }),
+    );
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn parse_duplicate_periodic_commit_reports_error() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "USING PERIODIC COMMIT USING PERIODIC COMMIT RETURN 1" }),
+    );
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn parse_duplicate_explain_and_profile_reports_error() {
+    for query in ["EXPLAIN EXPLAIN RETURN 1", "PROFILE PROFILE RETURN 1"] {
+        let v = call_text("cypher_parse", json!({ "query": query }));
+        assert_eq!(v["ok"], false, "unexpectedly parsed {query}");
+        assert!(!v["error"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn mcp_explain_reports_management_boundary() {
+    let v = call_text("cypher_explain", json!({ "query": "SHOW DATABASES" }));
+    assert_eq!(v["stage_failed"], "plan");
+    assert!(v["error"].as_str().unwrap().contains("administration"));
+}
+
+#[test]
+fn mcp_profile_reports_management_boundary() {
+    let response = call("cypher_plan", json!({ "query": "PROFILE SHOW DATABASES" }));
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("administration"));
+}
+
+#[test]
+fn mcp_optimize_reports_management_boundary() {
+    let response = call("cypher_optimize", json!({ "query": "SHOW DATABASES" }));
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("administration"));
+}
+
+#[test]
+fn mcp_cost_reports_management_boundary() {
+    let response = call("cypher_cost", json!({ "query": "SHOW DATABASES" }));
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("administration"));
+}
+
+#[test]
+fn mcp_columns_reports_management_boundary() {
+    let response = call("cypher_columns", json!({ "query": "SHOW DATABASES" }));
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("administration"));
+}
+
+#[test]
+fn mcp_analyze_admin_command_returns_structured_result() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "SHOW DATABASES YIELD name WHERE name = 'neo4j'" }),
+    );
+    assert!(v["issues"].as_array().unwrap().is_empty());
+    assert!(v["bindings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_analyze_admin_yield_alias_returns_clean_result() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "SHOW DATABASES YIELD name AS database_name WHERE database_name = 'neo4j' RETURN database_name" }),
+    );
+    assert!(v["issues"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_analyze_admin_yield_alias_ordering_returns_clean_result() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "SHOW DATABASES YIELD name AS database_name RETURN database_name ORDER BY database_name" }),
+    );
+    assert!(v["issues"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_analyze_admin_yield_alias_paging_returns_clean_result() {
+    let v = call_text(
+        "cypher_analyze",
+        json!({ "query": "SHOW DATABASES YIELD name AS database_name RETURN database_name SKIP 1 LIMIT 2" }),
+    );
+    assert!(v["issues"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn parse_duplicate_show_yield_binding_reports_error() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "SHOW DATABASES YIELD name, name" }),
+    );
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate result column"));
+}
+
+#[test]
+fn parse_duplicate_show_yield_alias_reports_error() {
+    let v = call_text(
+        "cypher_parse",
+        json!({ "query": "SHOW DATABASES YIELD name AS value, type AS value" }),
+    );
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate result column"));
 }
 
 #[test]

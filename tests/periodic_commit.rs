@@ -23,6 +23,11 @@ fn parses_periodic_commit_without_limit() {
 }
 
 #[test]
+fn rejects_duplicate_periodic_commit_options() {
+    assert!(parse("USING PERIODIC COMMIT USING PERIODIC COMMIT RETURN 1").is_err());
+}
+
+#[test]
 fn accepts_radix_limits_and_rejects_invalid_limits() {
     let query = parse("USING PERIODIC COMMIT 0x200 RETURN 1").unwrap();
     assert_eq!(

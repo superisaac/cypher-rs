@@ -140,6 +140,50 @@ fn walk_output(plan: &Plan, out: &mut HashSet<String>) {
         }
         Plan::Distinct { input } => walk_output(input, out),
         Plan::Union { left, .. } => walk_output(left, out),
+        Plan::Conditional {
+            branches,
+            else_branch,
+            ..
+        } => {
+            if let Some((_, branch)) = branches.first() {
+                walk_output(branch, out);
+            }
+            if let Some(branch) = else_branch {
+                walk_output(branch, out);
+            }
+        }
+        Plan::Subquery { input, subquery } => {
+            walk_output(input, out);
+            walk_output(subquery, out);
+        }
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            status_variable,
+            ..
+        } => {
+            walk_output(input, out);
+            if *returns_rows {
+                walk_output(subquery, out);
+            }
+            out.extend(status_variable.iter().cloned());
+        }
+        Plan::Use { input, .. } => walk_output(input, out),
+        Plan::Next { input } | Plan::SubqueryScope { input, .. } => walk_output(input, out),
+        Plan::NextUnion { union, .. } => walk_output(union, out),
+        Plan::SegmentInput { columns } => out.extend(columns.iter().cloned()),
+        Plan::Finish { .. } => {}
+        Plan::CreateNamedIndex { .. } | Plan::DropNamedIndex { .. } => {}
+        Plan::CreateNamedNodeConstraint { .. } => {}
+        Plan::Insert { input, patterns } | Plan::Replace { input, patterns } => {
+            walk_output(input, out);
+            for pattern in patterns {
+                insert_pattern_bindings(pattern, out);
+            }
+        }
+        Plan::DropNamedConstraint { .. } => {}
+        Plan::CreateVectorIndex { .. } => {}
     }
 }
 
@@ -279,6 +323,22 @@ pub fn required_input_columns(plan: &Plan, outer_demand: &HashSet<String>) -> Ha
             }
             acc
         }
+        Plan::Insert { input, patterns } | Plan::Replace { input, patterns } => {
+            let input_bindings = output_columns(input);
+            let mut pattern_bindings = HashSet::new();
+            for pattern in patterns {
+                insert_pattern_bindings(pattern, &mut pattern_bindings);
+            }
+            let mut acc: HashSet<_> = outer_demand
+                .difference(&pattern_bindings)
+                .cloned()
+                .collect();
+            acc.extend(pattern_bindings.intersection(&input_bindings).cloned());
+            for pattern in patterns {
+                walk_pattern_expressions(pattern, &mut acc);
+            }
+            acc
+        }
         Plan::Merge {
             pattern, actions, ..
         } => {
@@ -375,6 +435,79 @@ pub fn required_input_columns(plan: &Plan, outer_demand: &HashSet<String>) -> Ha
             // `optional` directly with split demand.
             outer_demand.clone()
         }
+        Plan::Conditional {
+            branches,
+            else_branch,
+            ..
+        } => {
+            let mut demand = outer_demand.clone();
+            for (predicate, branch) in branches {
+                demand.extend(used_vars_expr(predicate));
+                demand.extend(required_input_columns(branch, outer_demand));
+            }
+            if let Some(branch) = else_branch {
+                demand.extend(required_input_columns(branch, outer_demand));
+            }
+            demand
+        }
+        Plan::Subquery { input, subquery } => {
+            let mut demand = required_input_columns(input, outer_demand);
+            demand.extend(required_input_columns(subquery, outer_demand));
+            demand
+        }
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            status_variable,
+            disjoint,
+            ..
+        } => {
+            let mut input_demand = outer_demand.clone();
+            if let Some(variable) = status_variable {
+                input_demand.remove(variable);
+            }
+            let subquery_demand = if *returns_rows {
+                output_columns(subquery)
+            } else {
+                HashSet::new()
+            };
+            input_demand.retain(|column| !subquery_demand.contains(column));
+            let mut demand = required_input_columns(input, &input_demand);
+            demand.extend(input_demand);
+            demand.extend(required_input_columns(subquery, &subquery_demand));
+            if let Some(TransactionDisjoint::Expressions(expressions)) = disjoint {
+                for expression in expressions {
+                    demand.extend(used_vars_expr(expression));
+                }
+            }
+            demand
+        }
+        Plan::Use { input, graph } => {
+            let mut demand = required_input_columns(input, outer_demand);
+            demand.extend(used_vars_expr(graph));
+            demand
+        }
+        Plan::Next { input }
+        | Plan::SubqueryScope {
+            input,
+            imports: crate::SubqueryImports::All,
+        } => required_input_columns(input, outer_demand),
+        Plan::SubqueryScope {
+            input,
+            imports: crate::SubqueryImports::Named(names),
+        } => {
+            let mut demand = required_input_columns(input, outer_demand);
+            demand.extend(names.iter().cloned());
+            demand
+        }
+        Plan::NextUnion { input, .. } => output_columns(input),
+        Plan::SegmentInput { columns } => columns.iter().cloned().collect(),
+        Plan::Finish { input } => required_input_columns(input, &HashSet::new()),
+        Plan::CreateNamedIndex { .. } | Plan::DropNamedIndex { .. } => HashSet::new(),
+        Plan::CreateNamedNodeConstraint { .. } => HashSet::new(),
+        Plan::DropNamedConstraint { .. } => HashSet::new(),
+        Plan::CreateVectorIndex { .. } => HashSet::new(),
         Plan::Distinct { .. } => {
             // Distinct is transparent: it passes every column through unchanged.
             outer_demand.clone()
@@ -404,7 +537,21 @@ fn used_vars_expr(expr: &Expr) -> HashSet<String> {
     out
 }
 
+pub(crate) fn insert_property_references(
+    expr: &Expr,
+    created: &HashSet<String>,
+) -> HashSet<String> {
+    let mut references = HashSet::new();
+    walk_scoped_expr(expr, &mut references, Some(created));
+    references
+}
+
 fn walk_expr(expr: &Expr, out: &mut HashSet<String>) {
+    walk_scoped_expr(expr, out, None);
+}
+
+fn walk_scoped_expr(expr: &Expr, out: &mut HashSet<String>, watched: Option<&HashSet<String>>) {
+    let walk_expr = |expr: &Expr, out: &mut HashSet<String>| walk_scoped_expr(expr, out, watched);
     match expr {
         Expr::Variable(v) => {
             out.insert(v.clone());
@@ -481,7 +628,7 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<String>) {
             projection,
         } => {
             let mut local = HashSet::new();
-            walk_pattern_expressions(pattern, &mut local);
+            walk_scoped_pattern_expressions(pattern, &mut local, watched);
             if let Some(predicate) = predicate {
                 walk_expr(predicate, &mut local);
             }
@@ -489,11 +636,17 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<String>) {
             if let Some(path_variable) = path_variable {
                 local.remove(path_variable);
             }
-            remove_pattern_bindings(pattern, &mut local);
+            if let Some(watched) = watched {
+                let mut pattern_names = HashSet::new();
+                insert_pattern_bindings(pattern, &mut pattern_names);
+                local.extend(pattern_names.intersection(watched).cloned());
+            } else {
+                remove_pattern_bindings(pattern, &mut local);
+            }
             out.extend(local);
         }
         Expr::PatternExpression { pattern } => {
-            walk_pattern_expressions(pattern, out);
+            walk_scoped_pattern_expressions(pattern, out, watched);
             insert_pattern_bindings(pattern, out);
         }
         Expr::Filter {
@@ -575,11 +728,103 @@ fn walk_expr(expr: &Expr, out: &mut HashSet<String>) {
                 walk_expr(v, out);
             }
         }
+        Expr::Subquery { clauses, .. } => {
+            if let Some(watched) = watched {
+                walk_subquery_references(clauses, out, watched);
+            }
+        }
         Expr::Literal(_) | Expr::Param(_) => {}
     }
 }
 
+fn walk_subquery_references(
+    clauses: &[Clause],
+    out: &mut HashSet<String>,
+    watched: &HashSet<String>,
+) {
+    for segment in clauses.split(|clause| matches!(clause, Clause::Union(_))) {
+        let mut visible = watched.clone();
+        for clause in segment {
+            let mut references = HashSet::new();
+            let mut visit = |expr: &Expr| walk_scoped_expr(expr, &mut references, Some(&visible));
+            match clause {
+                Clause::Match(matched) => {
+                    for pattern in &matched.patterns {
+                        walk_scoped_pattern_expressions(pattern, &mut references, Some(&visible));
+                        insert_pattern_bindings(pattern, &mut references);
+                    }
+                }
+                Clause::Where(expr) | Clause::Skip(expr) | Clause::Limit(expr) => visit(expr),
+                Clause::OrderBy(items) => {
+                    for item in items {
+                        visit(&item.expr);
+                    }
+                }
+                Clause::With(projection) | Clause::Return(projection) => {
+                    for item in &projection.items {
+                        visit(&item.expr);
+                    }
+                    out.extend(references.intersection(&visible).cloned());
+                    if !projection.include_existing {
+                        visible.clear();
+                    } else {
+                        for item in &projection.items {
+                            if let Some(alias) = &item.alias {
+                                visible.remove(alias);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Clause::Let(items) => {
+                    for item in items {
+                        visit(&item.expr);
+                    }
+                    out.extend(references.intersection(&visible).cloned());
+                    for item in items {
+                        if let Some(alias) = &item.alias {
+                            visible.remove(alias);
+                        }
+                    }
+                    continue;
+                }
+                Clause::Unwind(unwind) => {
+                    visit(&unwind.expr);
+                    out.extend(references.intersection(&visible).cloned());
+                    visible.remove(&unwind.alias);
+                    continue;
+                }
+                Clause::QueryBlock(body) => {
+                    walk_subquery_references(body, &mut references, &visible)
+                }
+                Clause::When(when) => {
+                    for branch in &when.branches {
+                        visit(&branch.predicate);
+                    }
+                    for branch in &when.branches {
+                        walk_subquery_references(&branch.clauses, &mut references, &visible);
+                    }
+                    if let Some(body) = &when.else_branch {
+                        walk_subquery_references(body, &mut references, &visible);
+                    }
+                }
+                _ => {}
+            }
+            out.extend(references.intersection(&visible).cloned());
+        }
+    }
+}
+
 fn walk_pattern_expressions(pattern: &Pattern, out: &mut HashSet<String>) {
+    walk_scoped_pattern_expressions(pattern, out, None);
+}
+
+fn walk_scoped_pattern_expressions(
+    pattern: &Pattern,
+    out: &mut HashSet<String>,
+    watched: Option<&HashSet<String>>,
+) {
+    let walk_expr = |expr: &Expr, out: &mut HashSet<String>| walk_scoped_expr(expr, out, watched);
     for (_, value) in &pattern.anchor.properties {
         walk_expr(value, out);
     }

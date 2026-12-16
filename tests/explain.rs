@@ -71,6 +71,12 @@ fn rejects_malformed_or_misplaced_explain() {
 }
 
 #[test]
+fn rejects_duplicate_explain_and_profile_options() {
+    assert!(parse("EXPLAIN EXPLAIN RETURN 1").is_err());
+    assert!(parse("PROFILE PROFILE RETURN 1").is_err());
+}
+
+#[test]
 fn planner_wraps_queries_in_explain() {
     let query =
         parse("EXPLAIN USING PERIODIC COMMIT 250 LOAD CSV FROM $source AS row RETURN row").unwrap();

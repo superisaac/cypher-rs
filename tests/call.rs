@@ -98,6 +98,14 @@ fn semantic_analysis_checks_arguments_and_yield_predicate() {
 }
 
 #[test]
+fn rejects_duplicate_call_yield_bindings_during_analysis() {
+    let query = parse("CALL db.proc() YIELD value AS result, other AS result").unwrap();
+    assert!(analyze(&query)
+        .errors()
+        .any(|issue| issue.code == "DUPLICATE_YIELD_BINDING"));
+}
+
+#[test]
 fn planner_preserves_call_and_filters_yielded_rows() {
     let query =
         parse("MATCH (n) CALL db.score(n) YIELD score WHERE score > 0 RETURN n, score").unwrap();

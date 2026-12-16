@@ -14,10 +14,9 @@
 </div>
 
 A standalone openCypher front-end in pure Rust: lexer, parser, AST,
-semantic analyzer, and logical plan generator. No storage. No executor.
-No opinion about how nodes and edges are laid out on disk. Drop it into
-any Rust graph-DB-shaped project that needs Cypher input without taking
-on `libcypher-parser` as a C dependency.
+semantic analyzer, logical plan generator, and sequential query control.
+Rust graph database backends supply storage and evaluate ordinary query
+operators. The library has no C dependency on `libcypher-parser`.
 
 ## Why
 
@@ -30,16 +29,22 @@ What's missing is a pure-Rust, library-grade, MIT-licensed Cypher front-end with
 | Stage | What | Status |
 |---|---|---|
 | Lexer | tokens for openCypher 9 grammar | partial (v0.2) |
-| Parser | concrete syntax tree | partial (MATCH/OPTIONAL MATCH/WHERE/WITH/RETURN/ORDER BY/LIMIT/SKIP plus CREATE/MERGE/SET/REMOVE/DELETE/UNWIND) |
+| Parser | concrete syntax tree | partial (openCypher queries and updates plus Cypher 25 LET/USE/WHEN/NEXT/FINISH/INSERT/REPLACE, CALL subqueries, EXISTS/COUNT subquery expressions, transaction modifiers, modern schema syntax, and structured management commands) |
 | AST lowering | symbol table, variable binding | partial (v0.3) |
-| Semantic analysis | scope / label / rel-type checks | partial (v0.3 - type checks deferred) |
-| Logical plan | algebra: scan · expand · filter · project · agg | partial (v0.4-v0.5) |
+| Semantic analysis | scope / label / rel-type / expression type checks | partial (v1.1; schema-dependent metadata remains conservative) |
+| Logical plan | algebra: scan · expand · filter · project · conditional · subquery | partial (management commands remain an AST/static-validation boundary) |
 | Plan rewriter | predicate pushdown, projection-pruning analysis | partial (v0.6 pushdown, v0.10 prune analysis) |
 | Cost model | pluggable trait; default = cardinality-only | partial (v0.7) |
 | Diagnostics | `miette`-powered span errors | planned |
 
-Not in scope: physical plan, storage adapter, executor, network
-protocol, server.
+The `execution::execute` entry point handles `NEXT`, `FINISH`, and
+transaction subqueries. Implement `execution::QueryBackend` for ordinary
+plan operators and call `ExecutionContext::execute` to evaluate children.
+For `CALL { ... } IN TRANSACTIONS`, implement `execution::TransactionBackend`
+and delegate `QueryBackend::execute_transaction_subquery` to
+`ExecutionContext::execute_transactions`. The backend owns graph storage
+and opens, commits, and rolls back each inner transaction. It also reports
+whether the outer transaction has uncommitted writes.
 
 ## ✦ Install
 

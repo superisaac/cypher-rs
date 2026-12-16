@@ -59,11 +59,62 @@ pub enum QueryOption {
     },
 }
 
+/// Action to take after a failed inner transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransactionErrorMode {
+    Continue,
+    Break,
+    Fail,
+    Retry {
+        seconds: Option<Expr>,
+        fallback: TransactionRetryFallback,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionRetryFallback {
+    Continue,
+    Break,
+    Fail,
+}
+
+/// Batch scheduling policy for concurrent transactions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransactionDisjoint {
+    None,
+    Auto,
+    Expressions(Vec<Expr>),
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
     SchemaCommand(SchemaCommand),
+    AdminCommand(AdminCommand),
     Match(MatchClause),
     Create(CreateClause),
+    /// Insert graph patterns (Cypher 25).
+    Insert(CreateClause),
+    /// Replace graph patterns (Cypher 25).
+    Replace(CreateClause),
+    /// A nested query block introduced by `CALL { ... }`.
+    Subquery(Vec<Clause>),
+    OptionalSubquery(Vec<Clause>),
+    /// The variable scope declared at the start of a CALL subquery body.
+    SubqueryScope(SubqueryImports),
+    SubqueryInTransactions {
+        clauses: Vec<Clause>,
+        concurrent: bool,
+        batch_size: Option<u64>,
+        /// Parameter name when the batch size is supplied at runtime.
+        batch_size_parameter: Option<String>,
+        concurrency: Option<u64>,
+        /// Parameter name when the concurrency is supplied at runtime.
+        concurrency_parameter: Option<String>,
+        on_error: Option<TransactionErrorMode>,
+        status_variable: Option<String>,
+        disjoint: Option<TransactionDisjoint>,
+    },
     Merge(MergeClause),
     Set(SetClause),
     Remove(RemoveClause),
@@ -78,6 +129,18 @@ pub enum Clause {
     /// Pipeline break: project the current row set and pass it to the
     /// next clause. Semantics mirror RETURN but the query continues.
     With(ReturnClause),
+    /// Bind expressions while preserving the current scope (Cypher 25).
+    Let(Vec<ReturnItem>),
+    /// Select the graph namespace for subsequent clauses (Cypher 25).
+    Use(Expr),
+    /// Conditional query branches (Cypher 25).
+    When(WhenClause),
+    /// Terminate the current query branch without a projection (Cypher 25).
+    Finish,
+    /// Group a composed query as one branch (Cypher 25).
+    QueryBlock(Vec<Clause>),
+    /// Continue with the next query segment (Cypher 25).
+    Next,
     OrderBy(Vec<OrderItem>),
     Limit(Expr),
     Skip(Expr),
@@ -93,6 +156,80 @@ pub enum SchemaCommand {
     DropIndex {
         label: String,
         properties: Vec<String>,
+    },
+    CreateNamedIndex {
+        name: String,
+        variable: String,
+        label: String,
+        properties: Vec<String>,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    CreateVectorIndex {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        /// Dimension from the legacy flat OPTIONS syntax.
+        dimensions: Option<u64>,
+        similarity_function: Option<String>,
+        if_not_exists: bool,
+        /// Modern OPTIONS map or parameter.
+        options: Option<Expr>,
+    },
+    CreateTextIndex {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    CreatePointIndex {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    CreateRangeIndex {
+        name: String,
+        variable: String,
+        label: String,
+        properties: Vec<String>,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    CreateFulltextIndex {
+        name: String,
+        variable: String,
+        relationship_type: String,
+        properties: Vec<String>,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    DropNamedIndex {
+        name: String,
+        if_exists: bool,
+        kind: NamedIndexKind,
+    },
+    CreateNamedNodeConstraint {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        mode: NamedConstraintMode,
+    },
+    CreateNamedRelationshipConstraint {
+        name: String,
+        variable: String,
+        relationship_type: String,
+        property: String,
+    },
+    DropNamedConstraint {
+        name: String,
+        if_exists: bool,
     },
     CreateNodeConstraint {
         variable: String,
@@ -118,11 +255,534 @@ pub enum SchemaCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedIndexKind {
+    /// A DROP INDEX command that identifies the index by name alone.
+    Unspecified,
+    Range,
+    Vector,
+    Text,
+    Point,
+    Fulltext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedConstraintMode {
+    Unique,
+    NodeKey,
+    NotNull,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdminCommand {
+    ShowDatabases,
+    ShowTransactions,
+    ShowIndexes,
+    ShowConstraints,
+    ShowUsers,
+    ShowUsersWithAuth,
+    ShowCurrentUser,
+    ShowSupportedPrivileges,
+    ShowRoles,
+    ShowAliases,
+    ShowSettings,
+    ShowPrivileges,
+    ShowProcedures,
+    ShowFunctions,
+    ShowServers,
+    CreateAlias(String),
+    DropAlias(String),
+    AlterAlias(String),
+    LocalAlias {
+        name: DatabaseTarget,
+        operation: Box<LocalAliasOperation>,
+    },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    AlterDatabase(String),
+    StartDatabase(String),
+    StopDatabase(String),
+    /// A lifecycle command with a parameterized target or additional options.
+    DatabaseLifecycle {
+        operation: DatabaseOperation,
+        target: DatabaseTarget,
+        wait: Option<DatabaseWait>,
+    },
+    CreateUser(String),
+    DropUser(String),
+    CreateRole(String),
+    DropRole(String),
+    Permission {
+        action: PermissionAction,
+        privilege: String,
+        role: String,
+    },
+    ShowWithYield {
+        kind: AdminCommandKind,
+        /// An optional selector for SHOW DATABASE or SHOW DATABASES.
+        database_target: Option<ShowDatabaseTarget>,
+        /// An optional alias name for SHOW ALIAS or SHOW ALIASES FOR DATABASE.
+        alias_target: Option<DatabaseTarget>,
+        /// Optional ID filter for SHOW TRANSACTIONS.
+        transaction_targets: Vec<Expr>,
+        /// Optional name filter for SHOW SETTINGS. A single expression can return
+        /// a string or a list, while comma-separated names are string literals.
+        setting_targets: Vec<Expr>,
+        /// An explicit category in SHOW FUNCTIONS.
+        function_category: Option<ShowFunctionCategory>,
+        /// An explicit index type filter in SHOW INDEXES.
+        index_type: Option<ShowIndexType>,
+        /// An explicit filter in SHOW CONSTRAINTS.
+        constraint_filter: Option<ShowConstraintFilter>,
+        /// An explicit modifier in SHOW ROLES.
+        role_options: Option<ShowRoleOptions>,
+        /// Scope and rendering options in SHOW PRIVILEGES.
+        privilege_options: Option<ShowPrivilegeOptions>,
+        /// Filter functions or procedures by the specified user's privileges.
+        executable_by: Option<RoutineExecutableBy>,
+        /// An explicit `YIELD *` requests all columns exposed by the backend.
+        yield_all: bool,
+        yields: Vec<YieldItem>,
+        /// Sorting and pagination between YIELD and a following WHERE or RETURN.
+        /// YIELD sort expressions can use source column names or their aliases.
+        yield_page: Option<Box<ShowYieldPage>>,
+        predicate: Option<Expr>,
+        projection: Option<ReturnClause>,
+        /// Trailing sort keys for the final result stream.
+        order_by: Vec<OrderItem>,
+        skip: Option<Expr>,
+        limit: Option<Expr>,
+    },
+    TerminateTransactions,
+    /// Terminate the transactions identified by these expressions.
+    TerminateTransactionsById {
+        targets: Vec<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowDatabaseTarget {
+    /// Each component preserves its identifier boundaries, including quoted dots.
+    Name(Vec<String>),
+    Parameter(String),
+    Default,
+    Home,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowFunctionCategory {
+    All,
+    BuiltIn,
+    UserDefined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowIndexType {
+    All,
+    Range,
+    Lookup,
+    Fulltext,
+    Text,
+    Point,
+    Vector,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShowRoleOptions {
+    pub selection: Option<ShowRoleSelection>,
+    pub details: Option<ShowRoleDetails>,
+    pub as_commands: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShowPrivilegeOptions {
+    pub all: bool,
+    pub subject: Option<ShowPrivilegeSubject>,
+    pub as_commands: bool,
+    pub as_revoke_commands: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowPrivilegeSubject {
+    Role(Vec<DatabaseTarget>),
+    User(Vec<DatabaseTarget>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowRoleSelection {
+    All,
+    Populated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowRoleDetails {
+    Users,
+    AuthRules,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowConstraintFilter {
+    All,
+    ByType {
+        constraint_type: ShowConstraintType,
+        entity: Option<ConstraintEntity>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowConstraintType {
+    Uniqueness,
+    Key,
+    PropertyExistence,
+    PropertyType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintEntity {
+    Node,
+    Relationship,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineExecutableBy {
+    CurrentUser,
+    User(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShowYieldPage {
+    pub order_by: Vec<OrderItem>,
+    pub skip: Option<Expr>,
+    pub limit: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DatabaseOperation {
+    Create {
+        if_not_exists: bool,
+    },
+    CreateWithOptions(Box<DatabaseCreateOptions>),
+    Drop {
+        if_exists: bool,
+    },
+    DropWithOptions {
+        if_exists: bool,
+        composite: bool,
+        /// An omitted clause delegates alias handling to the backend default.
+        aliases: Option<DatabaseDropAliases>,
+        /// An omitted clause delegates data handling to the backend default.
+        data: Option<DatabaseDropData>,
+    },
+    Alter {
+        if_exists: bool,
+        changes: DatabaseAlterChanges,
+    },
+    Start,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DatabaseAlterChanges {
+    Set(Box<DatabaseAlterSettings>),
+    RemoveOptions(Vec<String>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DatabaseAlterSettings {
+    pub access: Option<DatabaseAccess>,
+    pub topology: Option<DatabaseTopology>,
+    pub default_language: Option<DatabaseCypherVersion>,
+    pub options: Vec<(String, Expr)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DatabaseCreateOptions {
+    pub composite: bool,
+    pub or_replace: bool,
+    pub if_not_exists: bool,
+    pub default_language: Option<DatabaseCypherVersion>,
+    pub topology: Option<DatabaseTopology>,
+    pub options: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseCypherVersion {
+    V5,
+    V25,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatabaseTopology {
+    pub primaries: Option<DatabaseReplicaCount>,
+    pub secondaries: Option<DatabaseReplicaCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseReplicaCount {
+    Literal(u32),
+    Parameter(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseDropAliases {
+    Restrict,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseDropData {
+    Dump,
+    Destroy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseTarget {
+    Name(String),
+    /// Components of an explicitly qualified name, in source order.
+    Qualified(Vec<String>),
+    Parameter(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalAliasOperation {
+    Create {
+        target: DatabaseTarget,
+        if_not_exists: bool,
+        or_replace: bool,
+        properties: Option<Expr>,
+    },
+    Alter {
+        if_exists: bool,
+        target: Option<DatabaseTarget>,
+        properties: Option<Expr>,
+    },
+    Drop {
+        if_exists: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseWait {
+    NoWait,
+    /// Without a timeout, use the database backend's default.
+    Wait {
+        seconds: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionAction {
+    Grant,
+    Deny,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminCommandKind {
+    Databases,
+    Transactions,
+    Indexes,
+    Constraints,
+    Users,
+    UsersWithAuth,
+    CurrentUser,
+    Roles,
+    Aliases,
+    Settings,
+    Privileges,
+    SupportedPrivileges,
+    Procedures,
+    Functions,
+    Servers,
+}
+
+impl AdminCommandKind {
+    pub fn result_columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Databases => &[
+                "name",
+                "type",
+                "aliases",
+                "access",
+                "databaseID",
+                "serverID",
+                "address",
+                "role",
+                "writer",
+                "requestedStatus",
+                "currentStatus",
+                "statusMessage",
+                "default",
+                "home",
+                "currentPrimariesCount",
+                "currentSecondariesCount",
+                "currentPropertyShardReplicas",
+                "requestedPrimariesCount",
+                "requestedSecondariesCount",
+                "requestedPropertyShardReplicas",
+                "creationTime",
+                "lastStartTime",
+                "lastStopTime",
+                "store",
+                "lastCommittedTxn",
+                "replicationLag",
+                "shardTxnLag",
+                "constituents",
+                "graphShards",
+                "propertyShards",
+                "defaultLanguage",
+                "options",
+            ],
+            Self::Transactions => &["transactionId", "username", "status"],
+            Self::Indexes => &[
+                "id",
+                "name",
+                "state",
+                "populationPercent",
+                "type",
+                "entityType",
+                "labelsOrTypes",
+                "properties",
+                "indexProvider",
+                "owningConstraint",
+                "lastRead",
+                "readCount",
+                "trackedSince",
+                "options",
+                "failureMessage",
+                "createStatement",
+            ],
+            Self::Constraints => &[
+                "id",
+                "name",
+                "type",
+                "entityType",
+                "labelsOrTypes",
+                "properties",
+                "enforcedLabel",
+                "classification",
+                "ownedIndex",
+                "propertyType",
+                "options",
+                "createStatement",
+            ],
+            Self::Users | Self::CurrentUser => &[
+                "user",
+                "roles",
+                "passwordChangeRequired",
+                "suspended",
+                "home",
+                "tags",
+            ],
+            Self::UsersWithAuth => &[
+                "user",
+                "roles",
+                "passwordChangeRequired",
+                "suspended",
+                "home",
+                "provider",
+                "auth",
+                "tags",
+            ],
+            Self::Roles => &["role", "member", "authRule", "command"],
+            Self::Aliases => &[
+                "name",
+                "composite",
+                "database",
+                "location",
+                "url",
+                "credentials",
+                "user",
+                "driver",
+                "properties",
+                "defaultLanguage",
+            ],
+            Self::Settings => &[
+                "name",
+                "value",
+                "isDynamic",
+                "defaultValue",
+                "description",
+                "startupValue",
+                "isExplicitlySet",
+                "validValues",
+                "isDeprecated",
+            ],
+            Self::Privileges => &[
+                "access",
+                "action",
+                "resource",
+                "graph",
+                "segment",
+                "role",
+                "immutable",
+                "user",
+                "command",
+                "users",
+            ],
+            Self::SupportedPrivileges => &["action", "qualifier", "target", "scope", "description"],
+            Self::Procedures => &[
+                "name",
+                "description",
+                "mode",
+                "worksOnSystem",
+                "signature",
+                "argumentDescription",
+                "returnDescription",
+                "admin",
+                "rolesExecution",
+                "rolesBoostedExecution",
+                "isDeprecated",
+                "deprecatedBy",
+                "option",
+            ],
+            Self::Functions => &[
+                "name",
+                "category",
+                "description",
+                "signature",
+                "isBuiltIn",
+                "argumentDescription",
+                "returnDescription",
+                "aggregating",
+                "rolesExecution",
+                "rolesBoostedExecution",
+                "isDeprecated",
+                "deprecatedBy",
+            ],
+            Self::Servers => &["name", "address", "state"],
+        }
+    }
+}
+
 impl SchemaCommand {
     pub fn name(&self) -> &'static str {
         match self {
             Self::CreateIndex { .. } => "CREATE INDEX",
             Self::DropIndex { .. } => "DROP INDEX",
+            Self::CreateNamedIndex { .. } => "CREATE INDEX",
+            Self::CreateVectorIndex { .. } => "CREATE VECTOR INDEX",
+            Self::CreateTextIndex { .. } => "CREATE TEXT INDEX",
+            Self::CreatePointIndex { .. } => "CREATE POINT INDEX",
+            Self::CreateRangeIndex { .. } => "CREATE RANGE INDEX",
+            Self::CreateFulltextIndex { .. } => "CREATE FULLTEXT INDEX",
+            Self::DropNamedIndex { .. } => "DROP INDEX",
+            Self::CreateNamedNodeConstraint { .. } => "CREATE CONSTRAINT",
+            Self::CreateNamedRelationshipConstraint { .. } => "CREATE CONSTRAINT",
+            Self::DropNamedConstraint { .. } => "DROP CONSTRAINT",
             Self::CreateNodeConstraint { .. } | Self::CreateRelationshipConstraint { .. } => {
                 "CREATE CONSTRAINT"
             }
@@ -380,6 +1040,84 @@ pub struct ReturnItem {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct WhenClause {
+    pub branches: Vec<WhenBranch>,
+    pub else_branch: Option<Vec<Clause>>,
+}
+
+/// The UNION arms that supply a query body's final result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubqueryImports {
+    All,
+    Named(Vec<String>),
+}
+
+pub(crate) fn subquery_body(clauses: &[Clause]) -> (Option<&SubqueryImports>, &[Clause]) {
+    match clauses.split_first() {
+        Some((Clause::SubqueryScope(imports), body)) => (Some(imports), body),
+        _ => (None, clauses),
+    }
+}
+
+pub(crate) fn terminal_clause(clauses: &[Clause]) -> Option<&Clause> {
+    clauses.iter().rev().find(|clause| {
+        !matches!(
+            clause,
+            Clause::OrderBy(_) | Clause::Skip(_) | Clause::Limit(_)
+        )
+    })
+}
+
+pub(crate) fn is_unit_clause(clause: &Clause) -> bool {
+    match clause {
+        Clause::Finish
+        | Clause::Create(_)
+        | Clause::Insert(_)
+        | Clause::Replace(_)
+        | Clause::Merge(_)
+        | Clause::Set(_)
+        | Clause::Remove(_)
+        | Clause::Delete(_)
+        | Clause::Foreach(_)
+        | Clause::When(_) => true,
+        Clause::QueryBlock(clauses) => final_query_branches(clauses)
+            .all(|branch| terminal_clause(branch).is_some_and(is_unit_clause)),
+        Clause::Subquery(clauses)
+        | Clause::OptionalSubquery(clauses)
+        | Clause::SubqueryInTransactions { clauses, .. } => {
+            let (_, body) = subquery_body(clauses);
+            final_query_branches(body)
+                .all(|branch| terminal_clause(branch).is_some_and(is_unit_clause))
+        }
+        Clause::Call(call) => call.yields.is_empty(),
+        _ => false,
+    }
+}
+
+pub(crate) fn can_end_query(clause: &Clause) -> bool {
+    match clause {
+        Clause::Return(_) => true,
+        Clause::QueryBlock(clauses) => final_query_branches(clauses)
+            .all(|branch| terminal_clause(branch).is_some_and(can_end_query)),
+        _ => is_unit_clause(clause),
+    }
+}
+
+pub(crate) fn final_query_branches(clauses: &[Clause]) -> impl Iterator<Item = &[Clause]> {
+    clauses
+        .rsplit(|clause| matches!(clause, Clause::Next))
+        .next()
+        .unwrap_or_default()
+        .split(|clause| matches!(clause, Clause::Union(_)))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhenBranch {
+    pub predicate: Expr,
+    pub clauses: Vec<Clause>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
     List(Vec<Expr>),
@@ -390,6 +1128,10 @@ pub enum Expr {
         name: String,
         distinct: bool,
         arguments: FunctionArguments,
+    },
+    Subquery {
+        kind: SubqueryExprKind,
+        clauses: Vec<Clause>,
     },
     ListComprehension {
         variable: String,
@@ -468,6 +1210,12 @@ pub enum Expr {
         op: UnOp,
         operand: Box<Expr>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryExprKind {
+    Exists,
+    Count,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -79,3 +79,8 @@ fn rejects_incomplete_or_misplaced_options() {
         assert!(parse(source).is_err(), "unexpectedly parsed {source}");
     }
 }
+
+#[test]
+fn rejects_duplicate_cypher_settings() {
+    assert!(parse("CYPHER runtime=slotted RUNTIME=interpreted RETURN 1").is_err());
+}

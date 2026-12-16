@@ -162,13 +162,38 @@ pub fn estimate_cost<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> f64 {
 /// Same as [`estimate_cost`] but returns the full estimate including
 /// estimated cardinality.
 pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
+    estimate_with_input(plan, model, 1.0)
+}
+
+fn estimate_with_input<M: CostModel + ?Sized>(
+    plan: &Plan,
+    model: &M,
+    segment_cardinality: f64,
+) -> Estimate {
     match plan {
+        Plan::SegmentInput { .. } => Estimate {
+            cardinality: segment_cardinality,
+            cost: 0.0,
+        },
+        Plan::NextUnion { input, union } => {
+            let input = estimate_preceding_segment(input, model, segment_cardinality);
+            let union = estimate_with_input(union, model, input.cardinality);
+            Estimate {
+                cardinality: union.cardinality,
+                cost: input.cost + union.cost,
+            }
+        }
         Plan::Empty => Estimate {
             cardinality: 1.0,
             cost: 0.0,
         },
         Plan::CreateIndex { .. }
         | Plan::DropIndex { .. }
+        | Plan::CreateNamedIndex { .. }
+        | Plan::DropNamedIndex { .. }
+        | Plan::CreateNamedNodeConstraint { .. }
+        | Plan::DropNamedConstraint { .. }
+        | Plan::CreateVectorIndex { .. }
         | Plan::CreateNodeConstraint { .. }
         | Plan::CreateRelationshipConstraint { .. }
         | Plan::DropNodeConstraint { .. }
@@ -190,7 +215,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             direction,
             ..
         } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let f = relationship_fanout(model.expand_fanout(rel_types, *direction), range.as_ref());
             let card = inp.cardinality * f;
             Estimate {
@@ -199,31 +224,62 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Filter { input, pred } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let sel = model.filter_selectivity(pred).clamp(0.0, 1.0);
             Estimate {
                 cardinality: inp.cardinality * sel,
                 cost: inp.cost + inp.cardinality,
             }
         }
+        Plan::Conditional {
+            input,
+            branches,
+            else_branch,
+        } => {
+            let mut estimates = branches
+                .iter()
+                .map(|(_, branch)| estimate_with_input(branch, model, segment_cardinality));
+            let first = estimates.next().unwrap_or(Estimate {
+                cardinality: 0.0,
+                cost: 0.0,
+            });
+            let mut cardinality = first.cardinality;
+            let mut cost = first.cost;
+            for branch in estimates {
+                cardinality = cardinality.max(branch.cardinality);
+                cost += branch.cost;
+            }
+            if let Some(branch) = else_branch {
+                let estimate = estimate_with_input(branch, model, segment_cardinality);
+                cardinality = cardinality.max(estimate.cardinality);
+                cost += estimate.cost;
+            }
+            let input = estimate_with_input(input, model, segment_cardinality);
+            Estimate {
+                cardinality: input.cardinality * cardinality,
+                cost: input.cost + input.cardinality * cost,
+            }
+        }
         Plan::PropertyMapFilter { input, map, .. } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let sel = model.filter_selectivity(map).clamp(0.0, 1.0);
             Estimate {
                 cardinality: inp.cardinality * sel,
                 cost: inp.cost + inp.cardinality,
             }
         }
-        Plan::PlannerHint { input, .. } => estimate(input, model),
-        Plan::PeriodicCommit { input, .. } => estimate(input, model),
-        Plan::Explain { input } => estimate(input, model),
-        Plan::Profile { input } => estimate(input, model),
+        Plan::PlannerHint { input, .. } => estimate_with_input(input, model, segment_cardinality),
+        Plan::PeriodicCommit { input, .. } => {
+            estimate_with_input(input, model, segment_cardinality)
+        }
+        Plan::Explain { input } => estimate_with_input(input, model, segment_cardinality),
+        Plan::Profile { input } => estimate_with_input(input, model, segment_cardinality),
         Plan::Create {
             input,
             unique,
             patterns,
         } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let work =
                 inp.cardinality * patterns.len().max(1) as f64 * if *unique { 2.0 } else { 1.0 };
             Estimate {
@@ -231,8 +287,16 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
                 cost: inp.cost + work,
             }
         }
+        Plan::Insert { input, patterns } | Plan::Replace { input, patterns } => {
+            let input = estimate_with_input(input, model, segment_cardinality);
+            let work = input.cardinality * patterns.len().max(1) as f64;
+            Estimate {
+                cardinality: input.cardinality,
+                cost: input.cost + work,
+            }
+        }
         Plan::Merge { input, actions, .. } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let work = inp.cardinality * (1 + actions.len()) as f64;
             Estimate {
                 cardinality: inp.cardinality,
@@ -240,14 +304,14 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Set { input, items } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: inp.cardinality,
                 cost: inp.cost + inp.cardinality * items.len().max(1) as f64,
             }
         }
         Plan::Remove { input, items } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: inp.cardinality,
                 cost: inp.cost + inp.cardinality * items.len().max(1) as f64,
@@ -256,7 +320,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
         Plan::Delete {
             input, expressions, ..
         } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: inp.cardinality,
                 cost: inp.cost + inp.cardinality * expressions.len().max(1) as f64,
@@ -265,7 +329,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
         Plan::Unwind {
             input, expression, ..
         } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let cardinality = inp.cardinality * model.unwind_rows(expression).max(0.0);
             Estimate {
                 cardinality,
@@ -278,8 +342,8 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             updates,
             ..
         } => {
-            let inp = estimate(input, model);
-            let body = estimate(updates, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
+            let body = estimate_with_input(updates, model, segment_cardinality);
             let iterations = model.unwind_rows(expression).max(0.0);
             Estimate {
                 cardinality: inp.cardinality,
@@ -291,7 +355,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             points,
             predicate,
         } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let lookup_rows = points.iter().fold(1.0, |rows, point| {
                 rows * model.start_point_cardinality(point).max(0.0)
             });
@@ -305,14 +369,14 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Project { input, .. } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: inp.cardinality,
                 cost: inp.cost + inp.cardinality,
             }
         }
         Plan::Sort { input, .. } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let n = inp.cardinality.max(1.0);
             Estimate {
                 cardinality: n,
@@ -320,7 +384,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Limit { input, count } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let lim = expr_as_f64(count).unwrap_or(inp.cardinality);
             Estimate {
                 cardinality: lim.min(inp.cardinality),
@@ -328,7 +392,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Skip { input, count } => {
-            let inp = estimate(input, model);
+            let inp = estimate_with_input(input, model, segment_cardinality);
             let skip = expr_as_f64(count).unwrap_or(0.0);
             Estimate {
                 cardinality: (inp.cardinality - skip).max(0.0),
@@ -336,8 +400,8 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Cartesian { left, right } => {
-            let l = estimate(left, model);
-            let r = estimate(right, model);
+            let l = estimate_with_input(left, model, segment_cardinality);
+            let r = estimate_with_input(right, model, segment_cardinality);
             let card = l.cardinality * r.cardinality;
             Estimate {
                 cardinality: card,
@@ -345,8 +409,8 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Optional { input, optional } => {
-            let i = estimate(input, model);
-            let o = estimate(optional, model);
+            let i = estimate_with_input(input, model, segment_cardinality);
+            let o = estimate_with_input(optional, model, segment_cardinality);
             // Outer-apply: at least the input rows pass through; up
             // to the optional rows extend them.
             let card = i.cardinality.max(o.cardinality);
@@ -356,28 +420,28 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::ShortestPath { input, .. } => {
-            let input = estimate(input, model);
+            let input = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: input.cardinality,
                 cost: input.cost + input.cardinality,
             }
         }
         Plan::NamedPath { input, .. } => {
-            let input = estimate(input, model);
+            let input = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: input.cardinality,
                 cost: input.cost + input.cardinality,
             }
         }
         Plan::ProcedureCall { input, .. } => {
-            let input = estimate(input, model);
+            let input = estimate_with_input(input, model, segment_cardinality);
             Estimate {
                 cardinality: input.cardinality,
                 cost: input.cost + input.cardinality,
             }
         }
         Plan::LoadCsv { input, url, .. } => {
-            let input = estimate(input, model);
+            let input = estimate_with_input(input, model, segment_cardinality);
             let cardinality = input.cardinality * model.load_csv_rows(url).max(0.0);
             Estimate {
                 cardinality,
@@ -385,7 +449,7 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Distinct { input } => {
-            let i = estimate(input, model);
+            let i = estimate_with_input(input, model, segment_cardinality);
             // Conservatively assume at most half the rows survive dedup.
             // Without statistics, any estimate is speculative.
             Estimate {
@@ -394,10 +458,10 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
             }
         }
         Plan::Union { left, right, all } => {
-            let left = estimate(left, model);
-            let right = estimate(right, model);
+            let left = estimate_with_input(left, model, segment_cardinality);
+            let right = estimate_with_input(right, model, segment_cardinality);
             let combined = left.cardinality + right.cardinality;
-            let cardinality = if *all {
+            let cardinality = if *all || combined == 0.0 {
                 combined
             } else {
                 (combined / 2.0).max(1.0)
@@ -407,7 +471,52 @@ pub fn estimate<M: CostModel + ?Sized>(plan: &Plan, model: &M) -> Estimate {
                 cost: left.cost + right.cost + combined,
             }
         }
+        Plan::Subquery { input, subquery } => {
+            let outer = estimate_with_input(input, model, segment_cardinality);
+            let inner = estimate_with_input(subquery, model, segment_cardinality);
+            Estimate {
+                cardinality: outer.cardinality * inner.cardinality.max(1.0),
+                cost: outer.cost + inner.cost,
+            }
+        }
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            ..
+        } => {
+            let outer = estimate_with_input(input, model, segment_cardinality);
+            let inner = estimate_with_input(subquery, model, segment_cardinality);
+            Estimate {
+                cardinality: if *returns_rows {
+                    outer.cardinality * inner.cardinality
+                } else {
+                    outer.cardinality
+                },
+                cost: outer.cost + inner.cost,
+            }
+        }
+        Plan::Use { input, .. } | Plan::SubqueryScope { input, .. } => {
+            estimate_with_input(input, model, segment_cardinality)
+        }
+        Plan::Next { input } => estimate_preceding_segment(input, model, segment_cardinality),
+        Plan::Finish { input } => Estimate {
+            cardinality: 0.0,
+            cost: estimate_with_input(input, model, segment_cardinality).cost,
+        },
     }
+}
+
+fn estimate_preceding_segment<M: CostModel + ?Sized>(
+    input: &Plan,
+    model: &M,
+    segment_cardinality: f64,
+) -> Estimate {
+    let mut estimate = estimate_with_input(input, model, segment_cardinality);
+    if matches!(input, Plan::Finish { .. }) {
+        estimate.cardinality = 1.0;
+    }
+    estimate
 }
 
 fn relationship_fanout(base: f64, range: Option<&RelationshipRange>) -> f64 {

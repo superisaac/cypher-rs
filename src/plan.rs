@@ -17,6 +17,7 @@
 //! print it, serialize it, optimize it, send it across a wire. See
 //! the [`std::fmt::Display`] impl for the indented tree rendering.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::ast::*;
@@ -45,7 +46,10 @@ pub enum Plan {
         dst_label: Option<String>,
     },
     /// Keep only rows where `pred` evaluates to true.
-    Filter { input: Box<Plan>, pred: Expr },
+    Filter {
+        input: Box<Plan>,
+        pred: Expr,
+    },
     /// Match an entity's properties against a complete map supplied at runtime.
     PropertyMapFilter {
         input: Box<Plan>,
@@ -64,12 +68,21 @@ pub enum Plan {
         keys: Vec<SortKey>,
     },
     /// Discard the first `count` rows.
-    Skip { input: Box<Plan>, count: Expr },
+    Skip {
+        input: Box<Plan>,
+        count: Expr,
+    },
     /// Keep at most `count` rows after any prior `Skip`.
-    Limit { input: Box<Plan>, count: Expr },
+    Limit {
+        input: Box<Plan>,
+        count: Expr,
+    },
     /// Cartesian product of two plan trees. Left-deep by convention
     /// (the lowerer reduces a list of patterns left-to-right).
-    Cartesian { left: Box<Plan>, right: Box<Plan> },
+    Cartesian {
+        left: Box<Plan>,
+        right: Box<Plan>,
+    },
     /// Outer-apply: for each row from `input`, evaluate `optional`.
     /// If `optional` produces rows, emit them. If it produces nothing,
     /// emit one row from `input` with the optional bindings as null.
@@ -78,11 +91,20 @@ pub enum Plan {
         optional: Box<Plan>,
     },
     /// Select shortest paths from an expanded pattern path.
-    ShortestPath { input: Box<Plan>, all: bool },
+    ShortestPath {
+        input: Box<Plan>,
+        all: bool,
+    },
     /// Bind the complete path produced by the input pattern to `variable`.
-    NamedPath { input: Box<Plan>, variable: String },
+    NamedPath {
+        input: Box<Plan>,
+        variable: String,
+    },
     /// Preserve a planner directive attached to a MATCH clause.
-    PlannerHint { input: Box<Plan>, hint: MatchHint },
+    PlannerHint {
+        input: Box<Plan>,
+        hint: MatchHint,
+    },
     /// Invoke a procedure for each input row and append its yielded fields.
     ProcedureCall {
         input: Box<Plan>,
@@ -102,6 +124,14 @@ pub enum Plan {
     Create {
         input: Box<Plan>,
         unique: bool,
+        patterns: Vec<Pattern>,
+    },
+    Insert {
+        input: Box<Plan>,
+        patterns: Vec<Pattern>,
+    },
+    Replace {
+        input: Box<Plan>,
         patterns: Vec<Pattern>,
     },
     /// Match an existing pattern or create it, then apply the corresponding
@@ -156,6 +186,41 @@ pub enum Plan {
         label: String,
         properties: Vec<String>,
     },
+    CreateNamedIndex {
+        name: String,
+        variable: String,
+        label: String,
+        properties: Vec<String>,
+        kind: IndexKind,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    CreateVectorIndex {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        dimensions: Option<u64>,
+        similarity_function: Option<String>,
+        if_not_exists: bool,
+        options: Option<Expr>,
+    },
+    DropNamedIndex {
+        name: String,
+        kind: NamedIndexKind,
+        if_exists: bool,
+    },
+    CreateNamedNodeConstraint {
+        name: String,
+        variable: String,
+        label: String,
+        property: String,
+        mode: NamedConstraintMode,
+    },
+    DropNamedConstraint {
+        name: String,
+        if_exists: bool,
+    },
     /// Create a uniqueness or property-existence constraint on nodes.
     CreateNodeConstraint {
         variable: String,
@@ -188,12 +253,18 @@ pub enum Plan {
         limit: Option<u64>,
     },
     /// Return execution-plan information instead of executing the query.
-    Explain { input: Box<Plan> },
+    Explain {
+        input: Box<Plan>,
+    },
     /// Execute the query while collecting runtime profile information.
-    Profile { input: Box<Plan> },
+    Profile {
+        input: Box<Plan>,
+    },
     /// Remove duplicate rows from `input`. Corresponds to `RETURN DISTINCT`
     /// or `WITH DISTINCT` in openCypher.
-    Distinct { input: Box<Plan> },
+    Distinct {
+        input: Box<Plan>,
+    },
     /// Combine rows from two independently planned query branches.
     /// Plain `UNION` removes duplicates; `UNION ALL` preserves them.
     Union {
@@ -201,6 +272,64 @@ pub enum Plan {
         right: Box<Plan>,
         all: bool,
     },
+    /// Select the first conditional branch whose predicate is true.
+    Conditional {
+        input: Box<Plan>,
+        branches: Vec<(Expr, Box<Plan>)>,
+        else_branch: Option<Box<Plan>>,
+    },
+    Subquery {
+        input: Box<Plan>,
+        subquery: Box<Plan>,
+    },
+    /// Restrict the correlated bindings available throughout a CALL body.
+    SubqueryScope {
+        input: Box<Plan>,
+        imports: SubqueryImports,
+    },
+    SubqueryInTransactions {
+        input: Box<Plan>,
+        subquery: Box<Plan>,
+        /// Returning calls emit the subquery's rows. Unit calls preserve the input rows.
+        returns_rows: bool,
+        concurrent: bool,
+        batch_size: Option<u64>,
+        batch_size_parameter: Option<String>,
+        concurrency: Option<u64>,
+        concurrency_parameter: Option<String>,
+        on_error: Option<TransactionErrorMode>,
+        status_variable: Option<String>,
+        disjoint: Option<TransactionDisjoint>,
+    },
+    Use {
+        input: Box<Plan>,
+        graph: Expr,
+    },
+    Next {
+        input: Box<Plan>,
+    },
+    /// Evaluate the preceding segment once and supply its table to every UNION arm.
+    NextUnion {
+        input: Box<Plan>,
+        union: Box<Plan>,
+    },
+    /// Read the table supplied by the enclosing NextUnion operator.
+    SegmentInput {
+        columns: Vec<String>,
+    },
+    /// Evaluate the input, including its updates, and emit no result rows.
+    Finish {
+        input: Box<Plan>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+    Range,
+    Vector,
+    Text,
+    Point,
+    Fulltext,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,7 +355,19 @@ pub enum PlanError {
     /// Every UNION branch must end in a projection.
     UnionBranchWithoutReturn,
     /// UNION branches must project the same number of columns.
-    UnionColumnCountMismatch { left: usize, right: usize },
+    UnionColumnCountMismatch {
+        left: usize,
+        right: usize,
+    },
+    UnionColumnNameMismatch,
+    ConditionalColumnCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ConditionalColumnNameMismatch,
+    TransactionOutputConflict(String),
+    UnnamedTransactionOutput,
+    EmptyTransactionWildcard,
     /// The parser supports the clause, but the logical planner does not.
     UnsupportedClause(&'static str),
 }
@@ -248,6 +389,28 @@ impl fmt::Display for PlanError {
                 f,
                 "plan: UNION branches project different column counts ({left} and {right})"
             ),
+            PlanError::UnionColumnNameMismatch => {
+                f.write_str("plan: UNION branches project different column names")
+            }
+            PlanError::ConditionalColumnCountMismatch { expected, actual } => write!(
+                f,
+                "plan: WHEN branches project different column counts ({expected} and {actual})"
+            ),
+            PlanError::ConditionalColumnNameMismatch => {
+                f.write_str("plan: WHEN branches project different column names")
+            }
+            PlanError::TransactionOutputConflict(column) => {
+                write!(
+                    f,
+                    "plan: transaction subquery output `{column}` conflicts with another binding"
+                )
+            }
+            PlanError::UnnamedTransactionOutput => f.write_str(
+                "plan: RETURN expressions in a transaction subquery must use AS to name the output",
+            ),
+            PlanError::EmptyTransactionWildcard => f.write_str(
+                "plan: RETURN * in a transaction subquery requires a local output column",
+            ),
             PlanError::UnsupportedClause(clause) => {
                 write!(f, "plan: {clause} clauses are not supported")
             }
@@ -266,31 +429,128 @@ pub fn plan(query: &Query) -> Result<Plan, PlanError> {
         return Err(PlanError::EmptyQuery);
     }
 
+    let (logical, _) = plan_query_body(&query.clauses)?;
+    Ok(apply_query_options(logical, &query.options))
+}
+
+fn plan_query_body(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
+    plan_query_body_with_input(clauses, Plan::Empty, None)
+}
+
+fn plan_call_body(
+    clauses: &[Clause],
+    transaction_imports: Option<&HashSet<String>>,
+) -> Result<(Plan, Option<usize>), PlanError> {
+    let (scope, body) = subquery_body(clauses);
+    let (mut plan, columns) = plan_query_body_with_input(body, Plan::Empty, transaction_imports)?;
+    if columns.is_none()
+        && final_query_branches(body)
+            .all(|branch| terminal_clause(branch).is_some_and(is_unit_clause))
+    {
+        plan = finish_unit(plan);
+    }
+    if let Some(imports) = scope {
+        plan = Plan::SubqueryScope {
+            input: Box::new(plan),
+            imports: imports.clone(),
+        };
+    }
+    Ok((plan, columns))
+}
+
+fn plan_query_body_with_input(
+    clauses: &[Clause],
+    input: Plan,
+    transaction_imports: Option<&HashSet<String>>,
+) -> Result<(Plan, Option<usize>), PlanError> {
+    let sequential = !matches!(input, Plan::Empty)
+        || clauses.iter().any(|clause| matches!(clause, Clause::Next));
+    let mut result = (input, None);
+    for segment in clauses.split(|clause| matches!(clause, Clause::Next)) {
+        result = plan_segment(segment, result.0, sequential, transaction_imports)?;
+    }
+    Ok(result)
+}
+
+fn plan_segment(
+    clauses: &[Clause],
+    input: Plan,
+    sequential: bool,
+    transaction_imports: Option<&HashSet<String>>,
+) -> Result<(Plan, Option<usize>), PlanError> {
+    let mut parts = clauses.split_inclusive(|clause| matches!(clause, Clause::Union(_)));
+    let first = parts.next().ok_or(PlanError::EmptyQuery)?;
+    if !matches!(first.last(), Some(Clause::Union(_))) {
+        let (plan, columns) =
+            plan_branch_with_input(first, input, sequential, transaction_imports)?;
+        let plan = if sequential && columns.is_none() {
+            finish_unit(plan)
+        } else {
+            plan
+        };
+        return Ok((plan, columns));
+    }
+
+    let branch_input = if matches!(input, Plan::Empty) {
+        Plan::Empty
+    } else {
+        let mut columns: Vec<_> = crate::prune::output_columns(&input).into_iter().collect();
+        columns.sort();
+        Plan::SegmentInput { columns }
+    };
+
     let mut branches = Vec::new();
     let mut operators = Vec::new();
-    let mut branch_start = 0;
-    for (index, clause) in query.clauses.iter().enumerate() {
-        if let Clause::Union(union) = clause {
-            branches.push(plan_branch(&query.clauses[branch_start..index])?);
+    for part in std::iter::once(first).chain(parts) {
+        let branch = if let Some(Clause::Union(union)) = part.last() {
             operators.push(*union);
-            branch_start = index + 1;
+            &part[..part.len() - 1]
+        } else {
+            part
+        };
+        let (plan, columns) = plan_branch_with_input(
+            branch,
+            branch_input.clone(),
+            sequential,
+            transaction_imports,
+        )?;
+        let plan = if columns.is_none() {
+            if !terminal_clause(branch).is_some_and(is_unit_clause) {
+                return Err(PlanError::UnionBranchWithoutReturn);
+            }
+            finish_unit(plan)
+        } else {
+            plan
+        };
+        branches.push((plan, columns));
+    }
+    if branches.len() != operators.len() + 1 {
+        return Err(PlanError::UnionBranchWithoutReturn);
+    }
+
+    let expected_columns = branches[0].1;
+    for (_, columns) in branches.iter().skip(1) {
+        match (expected_columns, *columns) {
+            (Some(left), Some(right)) if left != right => {
+                return Err(PlanError::UnionColumnCountMismatch { left, right });
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(PlanError::UnionBranchWithoutReturn);
+            }
+            _ => {}
         }
     }
-    branches.push(plan_branch(&query.clauses[branch_start..])?);
-
-    if operators.is_empty() {
-        let plan = branches.pop().expect("one branch").0;
-        return Ok(apply_query_options(plan, &query.options));
-    }
-
-    let expected_columns = branches[0].1.ok_or(PlanError::UnionBranchWithoutReturn)?;
-    for (_, columns) in branches.iter().skip(1) {
-        let columns = columns.ok_or(PlanError::UnionBranchWithoutReturn)?;
-        if columns != expected_columns {
-            return Err(PlanError::UnionColumnCountMismatch {
-                left: expected_columns,
-                right: columns,
-            });
+    if sequential
+        || transaction_imports.is_some()
+        || clauses
+            .iter()
+            .any(|clause| matches!(clause, Clause::QueryBlock(_)))
+    {
+        let expected = crate::prune::output_columns(&branches[0].0);
+        for (branch, _) in &branches[1..] {
+            if crate::prune::output_columns(branch) != expected {
+                return Err(PlanError::UnionColumnNameMismatch);
+            }
         }
     }
 
@@ -303,7 +563,25 @@ pub fn plan(query: &Query) -> Result<Plan, PlanError> {
             all: union.all,
         };
     }
-    Ok(apply_query_options(combined, &query.options))
+    if !matches!(input, Plan::Empty) {
+        combined = Plan::NextUnion {
+            input: Box::new(input),
+            union: Box::new(combined),
+        };
+    }
+    if expected_columns.is_none() {
+        combined = finish_unit(combined);
+    }
+    Ok((combined, expected_columns))
+}
+
+fn finish_unit(plan: Plan) -> Plan {
+    match plan {
+        Plan::Finish { .. } => plan,
+        input => Plan::Finish {
+            input: Box::new(input),
+        },
+    }
 }
 
 fn apply_query_options(mut plan: Plan, options: &[QueryOption]) -> Plan {
@@ -331,11 +609,22 @@ fn apply_query_options(mut plan: Plan, options: &[QueryOption]) -> Plan {
     plan
 }
 
-fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
-    let mut plan = Plan::Empty;
-    let mut project: Option<(bool, Vec<ProjectExpr>)> = None;
-    let mut return_distinct = false;
-    let mut visible_bindings = std::collections::HashSet::new();
+fn plan_branch_with_input(
+    clauses: &[Clause],
+    mut plan: Plan,
+    sequential: bool,
+    transaction_imports: Option<&HashSet<String>>,
+) -> Result<(Plan, Option<usize>), PlanError> {
+    if let [Clause::QueryBlock(clauses)] = clauses {
+        return plan_query_body_with_input(clauses, plan, transaction_imports);
+    }
+    let mut visible_bindings: HashSet<_> = crate::prune::output_columns(&plan);
+    if !matches!(plan, Plan::Empty | Plan::SegmentInput { .. }) {
+        plan = Plan::Next {
+            input: Box::new(plan),
+        };
+    }
+    let mut project = None;
     let mut return_columns = None;
     let mut sort: Option<Vec<SortKey>> = None;
     let mut skip: Option<Expr> = None;
@@ -347,6 +636,147 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
                 plan = Plan::CreateIndex {
                     label: label.clone(),
                     properties: properties.clone(),
+                };
+            }
+            Clause::AdminCommand(_) => return Err(PlanError::UnsupportedClause("administration")),
+            Clause::SchemaCommand(
+                SchemaCommand::CreateNamedIndex {
+                    name,
+                    variable,
+                    label,
+                    properties,
+                    if_not_exists,
+                    options,
+                }
+                | SchemaCommand::CreateRangeIndex {
+                    name,
+                    variable,
+                    label,
+                    properties,
+                    if_not_exists,
+                    options,
+                },
+            ) => {
+                plan = Plan::CreateNamedIndex {
+                    name: name.clone(),
+                    variable: variable.clone(),
+                    label: label.clone(),
+                    properties: properties.clone(),
+                    kind: IndexKind::Range,
+                    if_not_exists: *if_not_exists,
+                    options: options.clone(),
+                };
+            }
+            Clause::SchemaCommand(SchemaCommand::DropNamedIndex {
+                name,
+                kind,
+                if_exists,
+            }) => {
+                plan = Plan::DropNamedIndex {
+                    name: name.clone(),
+                    kind: *kind,
+                    if_exists: *if_exists,
+                };
+            }
+            Clause::SchemaCommand(SchemaCommand::CreateNamedNodeConstraint { .. }) => {
+                if let Clause::SchemaCommand(SchemaCommand::CreateNamedNodeConstraint {
+                    name,
+                    variable,
+                    label,
+                    property,
+                    mode,
+                }) = clause
+                {
+                    plan = Plan::CreateNamedNodeConstraint {
+                        name: name.clone(),
+                        variable: variable.clone(),
+                        label: label.clone(),
+                        property: property.clone(),
+                        mode: *mode,
+                    };
+                }
+            }
+            Clause::SchemaCommand(SchemaCommand::CreateNamedRelationshipConstraint { .. }) => {
+                return Err(PlanError::UnsupportedClause(
+                    "named relationship constraint",
+                ))
+            }
+            Clause::SchemaCommand(SchemaCommand::DropNamedConstraint { name, if_exists }) => {
+                plan = Plan::DropNamedConstraint {
+                    name: name.clone(),
+                    if_exists: *if_exists,
+                };
+            }
+            Clause::SchemaCommand(SchemaCommand::CreateVectorIndex {
+                name,
+                variable,
+                label,
+                property,
+                dimensions,
+                similarity_function,
+                if_not_exists,
+                options,
+            }) => {
+                plan = Plan::CreateVectorIndex {
+                    name: name.clone(),
+                    variable: variable.clone(),
+                    label: label.clone(),
+                    property: property.clone(),
+                    dimensions: *dimensions,
+                    similarity_function: similarity_function.clone(),
+                    if_not_exists: *if_not_exists,
+                    options: options.clone(),
+                };
+            }
+            Clause::SchemaCommand(
+                command @ (SchemaCommand::CreateTextIndex {
+                    name,
+                    variable,
+                    label,
+                    property,
+                    if_not_exists,
+                    options,
+                }
+                | SchemaCommand::CreatePointIndex {
+                    name,
+                    variable,
+                    label,
+                    property,
+                    if_not_exists,
+                    options,
+                }),
+            ) => {
+                let kind = if matches!(command, SchemaCommand::CreateTextIndex { .. }) {
+                    IndexKind::Text
+                } else {
+                    IndexKind::Point
+                };
+                plan = Plan::CreateNamedIndex {
+                    name: name.clone(),
+                    variable: variable.clone(),
+                    label: label.clone(),
+                    properties: vec![property.clone()],
+                    kind,
+                    if_not_exists: *if_not_exists,
+                    options: options.clone(),
+                };
+            }
+            Clause::SchemaCommand(SchemaCommand::CreateFulltextIndex {
+                name,
+                variable,
+                relationship_type,
+                properties,
+                if_not_exists,
+                options,
+            }) => {
+                plan = Plan::CreateNamedIndex {
+                    name: name.clone(),
+                    variable: variable.clone(),
+                    label: relationship_type.clone(),
+                    properties: properties.clone(),
+                    kind: IndexKind::Fulltext,
+                    if_not_exists: *if_not_exists,
+                    options: options.clone(),
                 };
             }
             Clause::SchemaCommand(SchemaCommand::DropIndex { label, properties }) => {
@@ -479,26 +909,191 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
                     };
                 }
             }
+            Clause::Let(items) => {
+                let exprs = items
+                    .iter()
+                    .map(|i| ProjectExpr {
+                        expr: i.expr.clone(),
+                        alias: i.alias.clone(),
+                    })
+                    .collect();
+                plan = Plan::Project {
+                    input: Box::new(plan),
+                    include_existing: true,
+                    exprs,
+                };
+                visible_bindings.extend(items.iter().filter_map(return_item_name));
+            }
+            Clause::Use(graph) => {
+                plan = Plan::Use {
+                    input: Box::new(plan),
+                    graph: graph.clone(),
+                };
+            }
+            Clause::When(when) => {
+                let mut expected_columns = None;
+                let mut expected_names = None;
+                let mut expected_bindings = None;
+                let branches = when
+                    .branches
+                    .iter()
+                    .enumerate()
+                    .map(|(index, branch)| {
+                        plan_query_body_with_input(
+                            &branch.clauses,
+                            Plan::Empty,
+                            transaction_imports,
+                        )
+                        .map(|(plan, columns)| {
+                            let names = projection_names(&branch.clauses);
+                            if (sequential || transaction_imports.is_some())
+                                && index > 0
+                                && expected_columns != columns
+                            {
+                                return Err(PlanError::ConditionalColumnCountMismatch {
+                                    expected: expected_columns.unwrap_or(0),
+                                    actual: columns.unwrap_or(0),
+                                });
+                            }
+                            if let Some(expected) = expected_columns {
+                                if Some(expected) != columns {
+                                    return Err(PlanError::ConditionalColumnCountMismatch {
+                                        expected,
+                                        actual: columns.unwrap_or(0),
+                                    });
+                                }
+                            } else {
+                                expected_columns = columns;
+                                expected_names = names.clone();
+                            }
+                            if let (Some(expected), Some(actual)) = (&expected_names, &names) {
+                                if expected.len() == actual.len()
+                                    && expected.iter().zip(actual).any(|(left, right)| {
+                                        left.is_some() && right.is_some() && left != right
+                                    })
+                                {
+                                    return Err(PlanError::ConditionalColumnNameMismatch);
+                                }
+                            }
+                            if transaction_imports.is_some() && columns.is_some() {
+                                let bindings = crate::prune::output_columns(&plan);
+                                let expected =
+                                    expected_bindings.get_or_insert_with(|| bindings.clone());
+                                if *expected != bindings {
+                                    return Err(PlanError::ConditionalColumnNameMismatch);
+                                }
+                            }
+                            Ok((branch.predicate.clone(), Box::new(plan)))
+                        })
+                    })
+                    .collect::<Result<Result<Vec<_>, _>, _>>()??;
+                let else_branch = when
+                    .else_branch
+                    .as_ref()
+                    .map(|clauses| {
+                        plan_query_body_with_input(clauses, Plan::Empty, transaction_imports).map(
+                            |(plan, columns)| {
+                                let names = projection_names(clauses);
+                                if (sequential || transaction_imports.is_some())
+                                    && expected_columns != columns
+                                {
+                                    return Err(PlanError::ConditionalColumnCountMismatch {
+                                        expected: expected_columns.unwrap_or(0),
+                                        actual: columns.unwrap_or(0),
+                                    });
+                                }
+                                if let (Some(expected), Some(actual)) = (expected_columns, columns)
+                                {
+                                    if expected != actual {
+                                        return Err(PlanError::ConditionalColumnCountMismatch {
+                                            expected,
+                                            actual,
+                                        });
+                                    }
+                                }
+                                if let (Some(expected), Some(actual)) = (&expected_names, &names) {
+                                    if expected.len() == actual.len()
+                                        && expected.iter().zip(actual).any(|(left, right)| {
+                                            left.is_some() && right.is_some() && left != right
+                                        })
+                                    {
+                                        return Err(PlanError::ConditionalColumnNameMismatch);
+                                    }
+                                }
+                                if let Some(expected) = &expected_bindings {
+                                    if crate::prune::output_columns(&plan) != *expected {
+                                        return Err(PlanError::ConditionalColumnNameMismatch);
+                                    }
+                                }
+                                Ok(Box::new(plan))
+                            },
+                        )
+                    })
+                    .transpose()?
+                    .transpose()?;
+                plan = Plan::Conditional {
+                    input: Box::new(plan),
+                    branches,
+                    else_branch,
+                };
+                visible_bindings = crate::prune::output_columns(&plan);
+                return_columns = expected_columns;
+            }
+            Clause::Finish => {
+                let input =
+                    finish_projection(plan, project.take(), sort.take(), skip.take(), limit.take());
+                plan = Plan::Finish {
+                    input: Box::new(input),
+                };
+                visible_bindings.clear();
+                return_columns = None;
+            }
             Clause::Return(r) => {
-                return_distinct = r.distinct;
+                let mut include_existing = r.include_existing;
+                let mut exprs: Vec<_> = r
+                    .items
+                    .iter()
+                    .map(|item| ProjectExpr {
+                        expr: item.expr.clone(),
+                        alias: item.alias.clone(),
+                    })
+                    .collect();
+                if let Some(imports) = transaction_imports {
+                    let mut explicit_names = HashSet::new();
+                    for item in &r.items {
+                        let name =
+                            return_item_name(item).ok_or(PlanError::UnnamedTransactionOutput)?;
+                        if !explicit_names.insert(name.clone()) {
+                            return Err(PlanError::TransactionOutputConflict(name));
+                        }
+                    }
+                    if include_existing {
+                        let mut columns: Vec<_> = visible_bindings.difference(imports).collect();
+                        if columns.is_empty() {
+                            return Err(PlanError::EmptyTransactionWildcard);
+                        }
+                        columns.sort();
+                        let wildcard = columns
+                            .into_iter()
+                            .filter(|column| !explicit_names.contains(*column))
+                            .map(|column| ProjectExpr {
+                                expr: Expr::Variable(column.clone()),
+                                alias: None,
+                            });
+                        exprs.splice(..0, wildcard);
+                        include_existing = false;
+                    }
+                }
                 return_columns = Some(
-                    r.items.len()
-                        + if r.include_existing {
+                    exprs.len()
+                        + if include_existing {
                             visible_bindings.len()
                         } else {
                             0
                         },
                 );
-                project = Some((
-                    r.include_existing,
-                    r.items
-                        .iter()
-                        .map(|i| ProjectExpr {
-                            expr: i.expr.clone(),
-                            alias: i.alias.clone(),
-                        })
-                        .collect(),
-                ));
+                project = Some((include_existing, r.distinct, exprs));
+                visible_bindings.extend(r.items.iter().filter_map(return_item_name));
             }
             Clause::OrderBy(items) => {
                 sort = Some(
@@ -521,6 +1116,90 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
                     input: Box::new(plan),
                     unique: create.unique,
                     patterns: create.patterns.clone(),
+                };
+            }
+            Clause::Insert(insert) => {
+                for pattern in &insert.patterns {
+                    collect_pattern_bindings(pattern, &mut visible_bindings);
+                }
+                plan = Plan::Insert {
+                    input: Box::new(plan),
+                    patterns: insert.patterns.clone(),
+                };
+            }
+            Clause::Replace(replace) => {
+                for pattern in &replace.patterns {
+                    collect_pattern_bindings(pattern, &mut visible_bindings);
+                }
+                plan = Plan::Replace {
+                    input: Box::new(plan),
+                    patterns: replace.patterns.clone(),
+                };
+            }
+            Clause::Subquery(clauses) => {
+                let (subplan, columns) = plan_call_body(clauses, None)?;
+                if columns.is_some() && subquery_body(clauses).0.is_some() {
+                    visible_bindings.extend(crate::prune::output_columns(&subplan));
+                }
+                plan = Plan::Subquery {
+                    input: Box::new(plan),
+                    subquery: Box::new(subplan),
+                };
+            }
+            Clause::OptionalSubquery(clauses) => {
+                let (subplan, columns) = plan_call_body(clauses, None)?;
+                if columns.is_some() && subquery_body(clauses).0.is_some() {
+                    visible_bindings.extend(crate::prune::output_columns(&subplan));
+                }
+                plan = Plan::Optional {
+                    input: Box::new(plan),
+                    optional: Box::new(subplan),
+                };
+            }
+            Clause::SubqueryInTransactions {
+                clauses,
+                concurrent,
+                batch_size,
+                batch_size_parameter,
+                concurrency,
+                concurrency_parameter,
+                on_error,
+                status_variable,
+                disjoint,
+            } => {
+                let imports = match subquery_body(clauses).0 {
+                    Some(SubqueryImports::Named(names)) => names.iter().cloned().collect(),
+                    Some(SubqueryImports::All) => visible_bindings.clone(),
+                    None => HashSet::new(),
+                };
+                let (subplan, columns) = plan_call_body(clauses, Some(&imports))?;
+                let returns_rows = columns.is_some();
+                let mut output = if returns_rows {
+                    crate::prune::output_columns(&subplan)
+                } else {
+                    HashSet::new()
+                };
+                if let Some(status) = status_variable {
+                    if !output.insert(status.clone()) {
+                        return Err(PlanError::TransactionOutputConflict(status.clone()));
+                    }
+                }
+                if let Some(column) = output.intersection(&visible_bindings).min() {
+                    return Err(PlanError::TransactionOutputConflict(column.clone()));
+                }
+                visible_bindings.extend(output);
+                plan = Plan::SubqueryInTransactions {
+                    input: Box::new(plan),
+                    subquery: Box::new(subplan),
+                    returns_rows,
+                    concurrent: *concurrent,
+                    batch_size: *batch_size,
+                    batch_size_parameter: batch_size_parameter.clone(),
+                    concurrency: *concurrency,
+                    concurrency_parameter: concurrency_parameter.clone(),
+                    on_error: on_error.clone(),
+                    status_variable: status_variable.clone(),
+                    disjoint: disjoint.clone(),
                 };
             }
             Clause::Merge(merge) => {
@@ -559,7 +1238,7 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
                 };
             }
             Clause::Foreach(foreach) => {
-                let (updates, _) = plan_branch(&foreach.clauses)?;
+                let (updates, _) = plan_query_body(&foreach.clauses)?;
                 plan = Plan::Foreach {
                     input: Box::new(plan),
                     variable: foreach.variable.clone(),
@@ -575,18 +1254,32 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
                     predicate: start.predicate.clone(),
                 };
             }
-            Clause::Union(_) => unreachable!("UNION markers are split before branch planning"),
+            Clause::Next | Clause::Union(_) | Clause::QueryBlock(_) | Clause::SubqueryScope(_) => {
+                unreachable!("query composition is handled before branch planning")
+            }
         }
     }
 
-    // Stack post-RETURN clauses on top: project → distinct? → sort → skip → limit.
-    if let Some((include_existing, exprs)) = project {
+    Ok((
+        finish_projection(plan, project, sort, skip, limit),
+        return_columns,
+    ))
+}
+
+fn finish_projection(
+    mut plan: Plan,
+    project: Option<(bool, bool, Vec<ProjectExpr>)>,
+    sort: Option<Vec<SortKey>>,
+    skip: Option<Expr>,
+    limit: Option<Expr>,
+) -> Plan {
+    if let Some((include_existing, distinct, exprs)) = project {
         plan = Plan::Project {
             input: Box::new(plan),
             include_existing,
             exprs,
         };
-        if return_distinct {
+        if distinct {
             plan = Plan::Distinct {
                 input: Box::new(plan),
             };
@@ -611,7 +1304,7 @@ fn plan_branch(clauses: &[Clause]) -> Result<(Plan, Option<usize>), PlanError> {
         };
     }
 
-    Ok((plan, return_columns))
+    plan
 }
 
 fn collect_match_bindings(clause: &MatchClause, bindings: &mut std::collections::HashSet<String>) {
@@ -634,6 +1327,15 @@ fn return_item_name(item: &ReturnItem) -> Option<String> {
         Expr::Variable(variable) => Some(variable.clone()),
         _ => None,
     })
+}
+
+fn projection_names(clauses: &[Clause]) -> Option<Vec<Option<String>>> {
+    let projection = match terminal_clause(final_query_branches(clauses).next()?)? {
+        Clause::Return(return_clause) | Clause::With(return_clause) => return_clause,
+        Clause::QueryBlock(clauses) => return projection_names(clauses),
+        _ => return None,
+    };
+    Some(projection.items.iter().map(return_item_name).collect())
 }
 
 fn lower_match(m: &MatchClause) -> Result<Plan, PlanError> {
@@ -840,6 +1542,12 @@ fn write_plan(plan: &Plan, f: &mut fmt::Formatter<'_>, depth: usize, root: bool)
     write!(f, "{indent}{lead}")?;
     match plan {
         Plan::Empty => writeln!(f, "Empty")?,
+        Plan::SegmentInput { columns } => writeln!(f, "SegmentInput {{ columns: {columns:?} }}")?,
+        Plan::NextUnion { input, union } => {
+            writeln!(f, "NextUnion")?;
+            write_plan(input, f, depth + 1, false)?;
+            write_plan(union, f, depth + 1, false)?;
+        }
         Plan::Scan { var, label } => writeln!(
             f,
             "Scan {{ var: {}, label: {} }}",
@@ -1127,6 +1835,71 @@ fn write_plan(plan: &Plan, f: &mut fmt::Formatter<'_>, depth: usize, root: bool)
             write_plan(left, f, depth + 1, false)?;
             write_plan(right, f, depth + 1, false)?;
         }
+        Plan::Conditional {
+            input,
+            branches,
+            else_branch,
+        } => {
+            writeln!(f, "Conditional")?;
+            write_plan(input, f, depth + 1, false)?;
+            for (predicate, branch) in branches {
+                writeln!(
+                    f,
+                    "{}WHEN {{ pred: {predicate:?} }}",
+                    "    ".repeat(depth + 1)
+                )?;
+                write_plan(branch, f, depth + 2, false)?;
+            }
+            if let Some(branch) = else_branch {
+                writeln!(f, "{}ELSE", "    ".repeat(depth + 1))?;
+                write_plan(branch, f, depth + 2, false)?;
+            }
+        }
+        Plan::SubqueryScope { input, imports } => {
+            writeln!(f, "SubqueryScope {{ imports: {imports:?} }}")?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::Subquery { input, subquery } => {
+            writeln!(f, "Subquery")?;
+            write_plan(subquery, f, depth + 1, false)?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::SubqueryInTransactions {
+            input,
+            subquery,
+            returns_rows,
+            concurrent,
+            batch_size,
+            batch_size_parameter,
+            concurrency,
+            concurrency_parameter,
+            on_error,
+            status_variable,
+            disjoint,
+        } => {
+            writeln!(
+                f,
+                "SubqueryInTransactions {{ returns_rows: {returns_rows}, concurrent: {concurrent}, batch_size: {batch_size:?}, batch_size_parameter: {batch_size_parameter:?}, concurrency: {concurrency:?}, concurrency_parameter: {concurrency_parameter:?}, on_error: {on_error:?}, status_variable: {status_variable:?}, disjoint: {disjoint:?} }}"
+            )?;
+            write_plan(subquery, f, depth + 1, false)?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::Use { input, graph } => {
+            writeln!(f, "Use {{ graph: {graph:?} }}")?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::Next { input } => { writeln!(f, "Next")?; write_plan(input, f, depth + 1, false)?; }
+        Plan::Finish { input } => {
+            writeln!(f, "Finish")?;
+            write_plan(input, f, depth + 1, false)?;
+        }
+        Plan::CreateNamedIndex { name, variable, label, properties, kind, if_not_exists, options } => writeln!(f, "CreateNamedIndex {{ name: {name}, variable: {variable}, label: {label}, properties: {properties:?}, kind: {kind:?}, if_not_exists: {if_not_exists}, options: {options:?} }}")?,
+        Plan::Insert { input, patterns } => { writeln!(f, "Insert {{ patterns: {} }}", patterns.len())?; write_plan(input, f, depth + 1, false)?; }
+        Plan::Replace { input, patterns } => { writeln!(f, "Replace {{ patterns: {} }}", patterns.len())?; write_plan(input, f, depth + 1, false)?; }
+        Plan::CreateVectorIndex { name, variable, label, property, dimensions, similarity_function, if_not_exists, options } => writeln!(f, "CreateVectorIndex {{ name: {name}, variable: {variable}, label: {label}, property: {property}, dimensions: {dimensions:?}, similarity_function: {similarity_function:?}, if_not_exists: {if_not_exists}, options: {options:?} }}")?,
+        Plan::CreateNamedNodeConstraint { name, variable, label, property, mode } => writeln!(f, "CreateNamedNodeConstraint {{ name: {name}, variable: {variable}, label: {label}, property: {property}, mode: {mode:?} }}")?,
+        Plan::DropNamedConstraint { name, if_exists } => writeln!(f, "DropNamedConstraint {{ name: {name}, if_exists: {if_exists} }}")?,
+        Plan::DropNamedIndex { name, kind, if_exists } => writeln!(f, "DropNamedIndex {{ name: {name}, kind: {kind:?}, if_exists: {if_exists} }}")?,
     }
     Ok(())
 }

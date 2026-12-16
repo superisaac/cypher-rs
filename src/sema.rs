@@ -206,41 +206,135 @@ fn analyze_statement<S: Schema + ?Sized>(
     schema: &S,
     report: &mut AnalysisReport,
 ) {
-    let mut branch_start = 0;
-    for (index, clause) in clauses.iter().enumerate() {
-        if matches!(clause, Clause::Union(_)) {
-            analyze_branch(&clauses[branch_start..index], schema, report);
-            branch_start = index + 1;
-        }
-    }
-    analyze_branch(&clauses[branch_start..], schema, report);
+    report
+        .bindings
+        .extend(check_query_segments(clauses, HashSet::new(), false, schema, &mut report.issues).0);
 }
 
-fn analyze_branch<S: Schema + ?Sized>(clauses: &[Clause], schema: &S, report: &mut AnalysisReport) {
-    let mut bindings = HashSet::new();
-    collect_bindings(clauses, &mut bindings);
-    let mut types = HashMap::new();
-    for clause in clauses {
-        {
-            let scoped = ScopedSchema {
-                base: schema,
-                variables: &types,
-            };
-            check_clause(
-                clause,
-                &bindings,
-                &scoped as &dyn Schema,
-                &mut report.issues,
-            );
+fn check_query_segments<S: Schema + ?Sized>(
+    clauses: &[Clause],
+    mut incoming: HashSet<String>,
+    preserve_outer_bindings: bool,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) -> (HashSet<String>, HashMap<String, CypherType>) {
+    let mut all_bindings = HashSet::new();
+    let mut types: HashMap<_, _> = incoming
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                schema.variable_type(name).unwrap_or(CypherType::Any),
+            )
+        })
+        .collect();
+    let outer_types = if preserve_outer_bindings {
+        types.clone()
+    } else {
+        HashMap::new()
+    };
+    let mut segments = clauses
+        .split(|clause| matches!(clause, Clause::Next))
+        .peekable();
+    while let Some(segment) = segments.next() {
+        let has_next = segments.peek().is_some();
+        let mut exported_types = None::<HashMap<String, CypherType>>;
+        for branch in segment.split(|clause| matches!(clause, Clause::Union(_))) {
+            let mut bindings = incoming.clone();
+            let mut types = types.clone();
+            collect_bindings(branch, &mut bindings);
+            let mut projection = None;
+            for clause in branch {
+                let scoped = ScopedSchema {
+                    base: schema,
+                    variables: &types,
+                };
+                let insert_bindings;
+                let clause_bindings = if matches!(clause, Clause::Insert(_)) {
+                    insert_bindings = types.keys().cloned().collect();
+                    &insert_bindings
+                } else {
+                    &bindings
+                };
+                let transaction_outputs =
+                    check_clause(clause, clause_bindings, &scoped as &dyn Schema, issues);
+                if let Some(outputs) = transaction_outputs {
+                    bindings.extend(outputs.keys().cloned());
+                    if matches!(clause, Clause::QueryBlock(_)) {
+                        types = outputs;
+                    } else {
+                        types.extend(outputs);
+                    }
+                }
+                if let Clause::Return(return_clause) = clause {
+                    projection = Some(return_clause);
+                    if has_next {
+                        bindings.extend(return_clause.items.iter().filter_map(return_item_name));
+                    }
+                }
+                let snapshot = types.clone();
+                let update_schema = ScopedSchema {
+                    base: schema,
+                    variables: &snapshot,
+                };
+                update_type_bindings(clause, &update_schema, &mut types);
+            }
+            if let Some(projection) = projection {
+                let snapshot = types.clone();
+                let scoped = ScopedSchema {
+                    base: schema,
+                    variables: &snapshot,
+                };
+                project_types(projection, &scoped, &mut types);
+                let projected_names: HashSet<_> = projection
+                    .items
+                    .iter()
+                    .filter_map(return_item_name)
+                    .collect();
+                types.retain(|name, _| bindings.contains(name) || projected_names.contains(name));
+            } else if let Some(Clause::When(when)) = branch.last() {
+                types.clear();
+                let names = when
+                    .branches
+                    .iter()
+                    .map(|branch| branch.clauses.as_slice())
+                    .chain(when.else_branch.as_deref())
+                    .find_map(subquery_output_names);
+                for name in names.into_iter().flatten().flatten() {
+                    types.insert(name.clone(), CypherType::Any);
+                    if has_next {
+                        bindings.insert(name);
+                    }
+                }
+            } else if !matches!(branch, [Clause::QueryBlock(_)]) {
+                types.clear();
+            }
+            if has_next {
+                for (name, ty) in &outer_types {
+                    types.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
+            }
+            all_bindings.extend(bindings);
+            if let Some(exported) = &mut exported_types {
+                exported.retain(|name, ty| match types.get(name) {
+                    Some(other) => {
+                        if ty != other {
+                            *ty = CypherType::Any;
+                        }
+                        true
+                    }
+                    None => false,
+                });
+            } else {
+                exported_types = Some(types);
+            }
         }
-        let snapshot = types.clone();
-        let update_schema = ScopedSchema {
-            base: schema,
-            variables: &snapshot,
-        };
-        update_type_bindings(clause, &update_schema, &mut types);
+        if let Some(exported) = exported_types {
+            incoming = exported.keys().cloned().collect();
+            types = exported;
+        }
     }
-    report.bindings.extend(bindings);
+    (all_bindings, types)
 }
 
 fn update_type_bindings<S: Schema + ?Sized>(
@@ -257,6 +351,26 @@ fn update_type_bindings<S: Schema + ?Sized>(
         Clause::Create(c) => {
             for pattern in &c.patterns {
                 add_pattern_types(pattern, types);
+            }
+        }
+        Clause::Insert(c) => {
+            for pattern in &c.patterns {
+                add_pattern_types(pattern, types);
+            }
+        }
+        Clause::Replace(c) => {
+            for pattern in &c.patterns {
+                add_pattern_types(pattern, types);
+            }
+        }
+        Clause::Subquery(clauses) => {
+            for nested in clauses {
+                update_type_bindings(nested, schema, types);
+            }
+        }
+        Clause::OptionalSubquery(clauses) => {
+            for nested in clauses {
+                update_type_bindings(nested, schema, types);
             }
         }
         Clause::Merge(m) => add_pattern_types(&m.pattern, types),
@@ -284,16 +398,31 @@ fn update_type_bindings<S: Schema + ?Sized>(
             }
         }
         Clause::With(with) => {
-            if !with.include_existing {
-                types.clear();
-            }
-            for item in &with.items {
+            project_types(with, schema, types);
+        }
+        Clause::Let(items) => {
+            for item in items {
                 if let Some(name) = return_item_name(item) {
                     types.insert(name, infer_expression_type_with(&item.expr, schema));
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn project_types<S: Schema + ?Sized>(
+    projection: &ReturnClause,
+    schema: &S,
+    types: &mut HashMap<String, CypherType>,
+) {
+    if !projection.include_existing {
+        types.clear();
+    }
+    for item in &projection.items {
+        if let Some(name) = return_item_name(item) {
+            types.insert(name, infer_expression_type_with(&item.expr, schema));
+        }
     }
 }
 
@@ -374,6 +503,19 @@ fn collect_bindings(clauses: &[Clause], out: &mut HashSet<String>) {
                     add_pattern_bindings(p, out);
                 }
             }
+            Clause::Insert(c) => {
+                for p in &c.patterns {
+                    add_pattern_bindings(p, out);
+                }
+            }
+            Clause::Replace(c) => {
+                for p in &c.patterns {
+                    add_pattern_bindings(p, out);
+                }
+            }
+            Clause::Subquery(_)
+            | Clause::OptionalSubquery(_)
+            | Clause::SubqueryInTransactions { .. } => {}
             Clause::Merge(m) => add_pattern_bindings(&m.pattern, out),
             Clause::Unwind(u) => {
                 out.insert(u.alias.clone());
@@ -394,8 +536,107 @@ fn collect_bindings(clauses: &[Clause], out: &mut HashSet<String>) {
                     }
                 }
             }
+            Clause::Let(items) => {
+                for item in items {
+                    if let Some(alias) = &item.alias {
+                        out.insert(alias.clone());
+                    }
+                }
+            }
             Clause::Union(_) => {}
             _ => {}
+        }
+    }
+}
+
+/// Validate the columns exposed by a subquery.  A subquery's final
+/// projection forms its public interface, so duplicate names are ambiguous
+/// for callers even when the expressions themselves are valid.
+fn check_subquery_outputs(clauses: &[Clause], issues: &mut Vec<SemIssue>) {
+    for branch in final_query_branches(clauses) {
+        let Some(projection) = projection_names(branch) else {
+            continue;
+        };
+        let mut names = HashSet::new();
+        for name in projection.into_iter().flatten() {
+            if !names.insert(name.clone()) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "DUPLICATE_SUBQUERY_OUTPUT",
+                    message: format!("subquery exposes duplicate output column `{name}`"),
+                });
+            }
+        }
+    }
+}
+
+fn subquery_output_names(clauses: &[Clause]) -> Option<Vec<Option<String>>> {
+    projection_names(final_query_branches(clauses).next()?)
+}
+
+fn check_transaction_output_names(clauses: &[Clause], issues: &mut Vec<SemIssue>) {
+    for branch in final_query_branches(clauses) {
+        match terminal_clause(branch) {
+            Some(Clause::Return(projection)) => {
+                if projection
+                    .items
+                    .iter()
+                    .any(|item| return_item_name(item).is_none())
+                {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "UNNAMED_TRANSACTION_OUTPUT",
+                        message: "RETURN expressions in a transaction subquery must use AS to name the output".into(),
+                    });
+                }
+            }
+            Some(Clause::QueryBlock(body)) => check_transaction_output_names(body, issues),
+            Some(Clause::When(when)) => {
+                for branch in &when.branches {
+                    check_transaction_output_names(&branch.clauses, issues);
+                }
+                if let Some(body) = &when.else_branch {
+                    check_transaction_output_names(body, issues);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn projection_names(branch: &[Clause]) -> Option<Vec<Option<String>>> {
+    let projection = match terminal_clause(branch)? {
+        Clause::Return(projection) | Clause::With(projection) => projection,
+        Clause::QueryBlock(clauses) => return subquery_output_names(clauses),
+        _ => return None,
+    };
+    Some(projection.items.iter().map(return_item_name).collect())
+}
+
+fn check_conditional_output_names(
+    branches: &[&[Clause]],
+    else_branch: Option<&[Clause]>,
+    issues: &mut Vec<SemIssue>,
+) {
+    let mut projections = branches
+        .iter()
+        .filter_map(|clauses| subquery_output_names(clauses));
+    let Some(expected) = projections.next() else {
+        return;
+    };
+    for actual in projections.chain(else_branch.into_iter().filter_map(subquery_output_names)) {
+        if expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(actual.iter())
+                .any(|(left, right)| left.is_some() && right.is_some() && left != right)
+        {
+            issues.push(SemIssue {
+                severity: SemSeverity::Error,
+                code: "CONDITIONAL_OUTPUT_NAME_MISMATCH",
+                message: "WHEN branches expose different output column names".into(),
+            });
+            return;
         }
     }
 }
@@ -423,14 +664,867 @@ fn add_rel_binding(r: &RelPattern, out: &mut HashSet<String>) {
     }
 }
 
+fn subquery_bindings(
+    scope: Option<&SubqueryImports>,
+    outer: &HashSet<String>,
+    issues: &mut Vec<SemIssue>,
+) -> HashSet<String> {
+    match scope {
+        Some(SubqueryImports::Named(names)) => names
+            .iter()
+            .filter(|name| {
+                if outer.contains(*name) {
+                    true
+                } else {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "unbound-variable",
+                        message: format!("CALL imports undefined variable `{name}`"),
+                    });
+                    false
+                }
+            })
+            .cloned()
+            .collect(),
+        _ => outer.clone(),
+    }
+}
+
+fn check_subquery<S: Schema + ?Sized>(
+    clauses: &[Clause],
+    bindings: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) -> Option<HashMap<String, CypherType>> {
+    let (scope, clauses) = subquery_body(clauses);
+    let bindings = subquery_bindings(scope, bindings, issues);
+    check_subquery_outputs(clauses, issues);
+    if scope.is_some() {
+        return Some(check_query_segments(clauses, bindings, true, schema, issues).1);
+    }
+    if clauses.iter().any(|clause| {
+        matches!(
+            clause,
+            Clause::Next
+                | Clause::Union(_)
+                | Clause::SubqueryInTransactions { .. }
+                | Clause::Insert(_)
+        )
+    }) {
+        check_query_segments(clauses, bindings, false, schema, issues);
+    } else {
+        let mut nested_bindings = bindings;
+        collect_bindings(clauses, &mut nested_bindings);
+        for clause in clauses {
+            check_clause(clause, &nested_bindings, schema, issues);
+        }
+    }
+    None
+}
+
+pub(crate) fn check_show_yields(
+    kind: AdminCommandKind,
+    database_target: Option<&ShowDatabaseTarget>,
+    role_options: Option<ShowRoleOptions>,
+    privilege_options: Option<&ShowPrivilegeOptions>,
+    yield_all: bool,
+    yields: &[YieldItem],
+) -> Result<(), SemIssue> {
+    let issue = |code, message: &str| SemIssue {
+        severity: SemSeverity::Error,
+        code,
+        message: message.into(),
+    };
+    if yield_all && !yields.is_empty() {
+        return Err(issue(
+            "INVALID_SHOW_YIELD",
+            "SHOW YIELD * cannot be combined with explicit columns",
+        ));
+    }
+    if yields.iter().any(|item| {
+        !show_columns(kind, database_target, role_options, privilege_options, true)
+            .any(|column| column == item.field)
+    }) {
+        return Err(issue(
+            "UNKNOWN_SHOW_YIELD_COLUMN",
+            "SHOW YIELD: unknown result column",
+        ));
+    }
+    let mut bindings = HashSet::new();
+    if yields.iter().any(|item| !bindings.insert(item.binding())) {
+        return Err(issue(
+            "DUPLICATE_SHOW_YIELD_BINDING",
+            "SHOW YIELD: duplicate result column binding",
+        ));
+    }
+    Ok(())
+}
+
+fn is_aggregate_call(expr: &Expr) -> bool {
+    let Expr::FunctionCall { name, .. } = expr else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "avg"
+            | "collect"
+            | "collect_list"
+            | "count"
+            | "max"
+            | "min"
+            | "sum"
+            | "percentilecont"
+            | "percentiledisc"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "stdev"
+            | "stdevp"
+            | "stdev_samp"
+            | "stdev_pop"
+    )
+}
+
+fn show_columns(
+    kind: AdminCommandKind,
+    database_target: Option<&ShowDatabaseTarget>,
+    role_options: Option<ShowRoleOptions>,
+    privilege_options: Option<&ShowPrivilegeOptions>,
+    extended: bool,
+) -> impl Iterator<Item = &'static str> {
+    let omit_database_flags = matches!(
+        database_target,
+        Some(ShowDatabaseTarget::Default | ShowDatabaseTarget::Home)
+    );
+    let privilege_commands = privilege_options.is_some_and(|options| options.as_commands);
+    let user_privileges = matches!(
+        privilege_options.and_then(|options| options.subject.as_ref()),
+        Some(ShowPrivilegeSubject::User(_))
+    );
+    kind.result_columns().iter().copied().filter(move |column| {
+        if matches!(
+            kind,
+            AdminCommandKind::Users
+                | AdminCommandKind::UsersWithAuth
+                | AdminCommandKind::CurrentUser
+        ) {
+            return extended || *column != "tags";
+        }
+        if kind == AdminCommandKind::Roles {
+            let options = role_options.unwrap_or_default();
+            return match *column {
+                "role" => extended || !options.as_commands,
+                "member" => options.details == Some(ShowRoleDetails::Users),
+                "authRule" => options.details == Some(ShowRoleDetails::AuthRules),
+                "command" => options.as_commands,
+                _ => false,
+            };
+        }
+        if kind == AdminCommandKind::Aliases {
+            return extended || !matches!(*column, "driver" | "properties" | "defaultLanguage");
+        }
+        if kind == AdminCommandKind::Settings {
+            return extended
+                || matches!(
+                    *column,
+                    "name" | "value" | "isDynamic" | "defaultValue" | "description"
+                );
+        }
+        if kind == AdminCommandKind::Functions {
+            return extended || matches!(*column, "name" | "category" | "description");
+        }
+        if kind == AdminCommandKind::Indexes {
+            return extended
+                || !matches!(
+                    *column,
+                    "trackedSince" | "options" | "failureMessage" | "createStatement"
+                );
+        }
+        if kind == AdminCommandKind::Constraints {
+            return extended
+                || !matches!(*column, "classification" | "options" | "createStatement");
+        }
+        if kind == AdminCommandKind::Procedures {
+            return extended
+                || matches!(*column, "name" | "description" | "mode" | "worksOnSystem");
+        }
+        if kind == AdminCommandKind::Privileges {
+            return if privilege_commands {
+                *column == "command"
+                    || (*column == "immutable" && extended)
+                    || (*column == "users" && user_privileges)
+            } else {
+                match *column {
+                    "command" | "users" => false,
+                    "user" => user_privileges,
+                    _ => true,
+                }
+            };
+        }
+        if kind != AdminCommandKind::Databases {
+            return true;
+        }
+        if omit_database_flags && matches!(*column, "default" | "home") {
+            return false;
+        }
+        extended
+            || matches!(
+                *column,
+                "name"
+                    | "type"
+                    | "aliases"
+                    | "access"
+                    | "address"
+                    | "role"
+                    | "writer"
+                    | "requestedStatus"
+                    | "currentStatus"
+                    | "statusMessage"
+                    | "default"
+                    | "home"
+                    | "constituents"
+            )
+    })
+}
+
+pub(crate) fn show_result_columns(
+    kind: AdminCommandKind,
+    database_target: Option<&ShowDatabaseTarget>,
+    role_options: Option<ShowRoleOptions>,
+    privilege_options: Option<&ShowPrivilegeOptions>,
+    yield_all: bool,
+    yields: &[YieldItem],
+) -> HashSet<String> {
+    if yields.is_empty() {
+        show_columns(
+            kind,
+            database_target,
+            role_options,
+            privilege_options,
+            yield_all,
+        )
+        .map(str::to_owned)
+        .collect()
+    } else {
+        yields.iter().map(|item| item.binding().into()).collect()
+    }
+}
+
+fn check_database_parameter(
+    name: &str,
+    schema: &(impl Schema + ?Sized),
+    issues: &mut Vec<SemIssue>,
+) {
+    if let Some(ty) = schema.parameter_type(name) {
+        if !matches!(ty, CypherType::String | CypherType::Any) {
+            push_type_error("database name", "STRING", &ty.to_string(), issues);
+        }
+    }
+}
+
+// Normalize a copy used for structural comparison. Keep the original spelling for
+// schema function lookup and for the AST delivered to the backend.
+fn normalize_expression_functions(expr: &mut Expr) {
+    let normalize = normalize_expression_functions;
+    match expr {
+        Expr::FunctionCall {
+            name, arguments, ..
+        } => {
+            if !name.contains('.') {
+                name.make_ascii_lowercase();
+            }
+            if let FunctionArguments::Expressions(arguments) = arguments {
+                arguments.iter_mut().for_each(normalize);
+            }
+        }
+        Expr::List(items)
+        | Expr::ComparisonChain {
+            arguments: items, ..
+        } => {
+            items.iter_mut().for_each(normalize);
+        }
+        Expr::Map(entries) => entries.iter_mut().for_each(|(_, value)| normalize(value)),
+        Expr::Property { base, .. }
+        | Expr::LabelPredicate {
+            expression: base, ..
+        }
+        | Expr::Unary { operand: base, .. } => normalize(base),
+        Expr::Subscript { base, index }
+        | Expr::Binary {
+            lhs: base,
+            rhs: index,
+            ..
+        } => {
+            normalize(base);
+            normalize(index);
+        }
+        Expr::Slice { base, start, end } => {
+            normalize(base);
+            start.iter_mut().chain(end).for_each(|expr| normalize(expr));
+        }
+        Expr::MapProjection { base, items } => {
+            normalize(base);
+            for item in items {
+                if let MapProjectionItem::Literal { value, .. } = item {
+                    normalize(value);
+                }
+            }
+        }
+        Expr::ListComprehension {
+            source,
+            predicate,
+            projection,
+            ..
+        } => {
+            normalize(source);
+            predicate
+                .iter_mut()
+                .chain(projection)
+                .for_each(|expr| normalize(expr));
+        }
+        Expr::CollectionPredicate {
+            source, predicate, ..
+        }
+        | Expr::Filter {
+            source, predicate, ..
+        }
+        | Expr::Extract {
+            source,
+            projection: predicate,
+            ..
+        } => {
+            normalize(source);
+            predicate.iter_mut().for_each(|expr| normalize(expr));
+        }
+        Expr::Reduce {
+            initial,
+            source,
+            expression,
+            ..
+        } => {
+            normalize(initial);
+            normalize(source);
+            expression.iter_mut().for_each(|expr| normalize(expr));
+        }
+        Expr::Case {
+            operand,
+            alternatives,
+            else_expr,
+        } => {
+            operand
+                .iter_mut()
+                .chain(else_expr)
+                .for_each(|expr| normalize(expr));
+            for alternative in alternatives {
+                normalize(&mut alternative.when);
+                normalize(&mut alternative.then);
+            }
+        }
+        Expr::PatternComprehension {
+            pattern,
+            predicate,
+            projection,
+            ..
+        } => {
+            normalize_pattern_functions(pattern);
+            predicate.iter_mut().for_each(|expr| normalize(expr));
+            normalize(projection);
+        }
+        Expr::PatternExpression { pattern } => normalize_pattern_functions(pattern),
+        // A subquery owns a separate clause tree. Keep its structural equality.
+        Expr::Subquery { .. } | Expr::Literal(_) | Expr::Variable(_) | Expr::Param(_) => {}
+    }
+}
+
+fn normalize_pattern_functions(pattern: &mut Pattern) {
+    let normalize = |properties: &mut [(String, Expr)], property_map: &mut Option<Expr>| {
+        for (_, value) in properties {
+            normalize_expression_functions(value);
+        }
+        property_map
+            .iter_mut()
+            .for_each(normalize_expression_functions);
+    };
+    normalize(
+        &mut pattern.anchor.properties,
+        &mut pattern.anchor.property_map,
+    );
+    for chain in &mut pattern.chain {
+        normalize(&mut chain.rel.properties, &mut chain.rel.property_map);
+        normalize(&mut chain.node.properties, &mut chain.node.property_map);
+    }
+}
+
+pub(crate) fn check_show_projection<S: Schema + ?Sized>(
+    projection: Option<&ReturnClause>,
+    input: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) -> bool {
+    let mut aggregates = false;
+    if let Some(projection) = projection {
+        for item in &projection.items {
+            check_expr_with(&item.expr, input, schema, issues, &mut |expr, _| {
+                aggregates |= is_aggregate_call(expr);
+                false
+            });
+        }
+    }
+    aggregates
+}
+
+pub(crate) fn check_show_order_by<S: Schema + ?Sized>(
+    projection: Option<&ReturnClause>,
+    aggregates: bool,
+    order_by: &[OrderItem],
+    input: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    if order_by.is_empty() {
+        return;
+    }
+    let Some(projection) = projection else {
+        for item in order_by {
+            check_expr_with(&item.expr, input, schema, issues, &mut |expr, issues| {
+                if !is_aggregate_call(expr) {
+                    return false;
+                }
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_ORDER_AGGREGATION",
+                    message: "SHOW ORDER BY cannot aggregate in the YIELD scope".into(),
+                });
+                true
+            });
+        }
+        return;
+    };
+    let mut projected_types = HashMap::new();
+    project_types(projection, schema, &mut projected_types);
+    let restricted = projection.distinct || aggregates;
+    let mut bindings = if restricted && !projection.include_existing {
+        HashSet::new()
+    } else {
+        input.clone()
+    };
+    bindings.extend(projected_types.keys().cloned());
+    let sort_schema = ScopedSchema {
+        base: schema,
+        variables: &projected_types,
+    };
+    let projected_expressions = if restricted {
+        projection
+            .items
+            .iter()
+            .map(|item| {
+                let mut expr = item.expr.clone();
+                normalize_expression_functions(&mut expr);
+                expr
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for item in order_by {
+        check_expr_with(
+            &item.expr,
+            &bindings,
+            &sort_schema as &dyn Schema,
+            issues,
+            &mut |expr, issues| {
+                if projected_expressions.iter().any(|projected| {
+                    std::mem::discriminant(projected) == std::mem::discriminant(expr)
+                }) {
+                    let mut normalized = expr.clone();
+                    normalize_expression_functions(&mut normalized);
+                    if projected_expressions.contains(&normalized) {
+                        // The projection has checked this expression in its input scope.
+                        return true;
+                    }
+                }
+                if is_aggregate_call(expr) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_ORDER_AGGREGATION",
+                        message: if aggregates {
+                            "SHOW ORDER BY must reuse a projected aggregation".into()
+                        } else {
+                            "SHOW ORDER BY cannot aggregate without an aggregating RETURN".into()
+                        },
+                    });
+                    return true;
+                }
+                false
+            },
+        );
+    }
+}
+
+fn check_show_paging<S: Schema + ?Sized>(
+    skip: Option<&Expr>,
+    limit: Option<&Expr>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    let no_variables = HashSet::new();
+    for (value, context) in [(skip, "SHOW SKIP"), (limit, "SHOW LIMIT")] {
+        if let Some(value) = value {
+            check_expr(value, &no_variables, schema, issues);
+            expect_type_with(value, &CypherType::Integer, context, schema, issues);
+            if numeric_literal(value).is_some_and(|value| value < 0.0) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_PAGE_SIZE",
+                    message: format!("{context} requires a non-negative integer"),
+                });
+            }
+        }
+    }
+}
+
+fn check_string_targets<S: Schema + ?Sized>(
+    targets: &[Expr],
+    (item_context, list_context): (&str, &str),
+    bindings: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    for target in targets {
+        check_expr(target, bindings, schema, issues);
+        if let Expr::List(items) = target {
+            for item in items {
+                let ty = infer_expression_type_with(item, schema);
+                if !matches!(ty, CypherType::String | CypherType::Any) {
+                    push_type_error(item_context, "STRING", &ty.to_string(), issues);
+                }
+            }
+        } else {
+            let ty = infer_expression_type_with(target, schema);
+            let valid = match &ty {
+                CypherType::String | CypherType::Any => true,
+                CypherType::List(item) => {
+                    matches!(item.as_ref(), CypherType::String | CypherType::Any)
+                }
+                _ => false,
+            };
+            if !valid {
+                push_type_error(
+                    list_context,
+                    "STRING or LIST<STRING>",
+                    &ty.to_string(),
+                    issues,
+                );
+            }
+        }
+    }
+}
+
 fn check_clause<S: Schema + ?Sized>(
     clause: &Clause,
     bindings: &HashSet<String>,
     schema: &S,
     issues: &mut Vec<SemIssue>,
-) {
+) -> Option<HashMap<String, CypherType>> {
     match clause {
         Clause::SchemaCommand(command) => check_schema_command(command, schema, issues),
+        Clause::AdminCommand(AdminCommand::ShowWithYield {
+            kind,
+            database_target,
+            alias_target,
+            transaction_targets,
+            setting_targets,
+            function_category,
+            index_type,
+            constraint_filter,
+            role_options,
+            privilege_options,
+            executable_by,
+            yield_all,
+            yields,
+            yield_page,
+            predicate,
+            projection,
+            order_by,
+            skip,
+            limit,
+        }) => {
+            if let Err(issue) = check_show_yields(
+                *kind,
+                database_target.as_ref(),
+                *role_options,
+                privilege_options.as_ref(),
+                *yield_all,
+                yields,
+            ) {
+                issues.push(issue);
+            }
+            if let Some(target) = database_target {
+                if *kind != AdminCommandKind::Databases {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_DATABASE_TARGET",
+                        message: "a database selector requires SHOW DATABASE".into(),
+                    });
+                }
+                match target {
+                    ShowDatabaseTarget::Parameter(name) => {
+                        check_database_parameter(name, schema, issues)
+                    }
+                    ShowDatabaseTarget::Name(parts) if parts.is_empty() => issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_DATABASE_TARGET",
+                        message: "missing SHOW DATABASE name".into(),
+                    }),
+                    _ => {}
+                }
+            }
+            if let Some(target) = alias_target {
+                if *kind != AdminCommandKind::Aliases {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_ALIAS_TARGET",
+                        message: "an alias selector requires SHOW ALIAS".into(),
+                    });
+                }
+                match target {
+                    DatabaseTarget::Parameter(name) => {
+                        check_database_parameter(name, schema, issues)
+                    }
+                    DatabaseTarget::Qualified(parts) if parts.len() < 2 => issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_ALIAS_TARGET",
+                        message: "a qualified alias name requires at least two components".into(),
+                    }),
+                    _ => {}
+                }
+            }
+            check_string_targets(
+                transaction_targets,
+                ("transaction ID", "transaction IDs"),
+                bindings,
+                schema,
+                issues,
+            );
+            if !setting_targets.is_empty() && *kind != AdminCommandKind::Settings {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_SETTING_TARGET",
+                    message: "setting names require SHOW SETTINGS".into(),
+                });
+            }
+            if (function_category.is_some() && *kind != AdminCommandKind::Functions)
+                || (executable_by.is_some()
+                    && !matches!(
+                        kind,
+                        AdminCommandKind::Functions | AdminCommandKind::Procedures
+                    ))
+            {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_ROUTINE_FILTER",
+                    message: "routine filter does not apply to this SHOW command".into(),
+                });
+            }
+            if index_type.is_some() && *kind != AdminCommandKind::Indexes {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_INDEX_TYPE",
+                    message: "an index type filter requires SHOW INDEXES".into(),
+                });
+            }
+            if constraint_filter.is_some() && *kind != AdminCommandKind::Constraints {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_CONSTRAINT_FILTER",
+                    message: "a constraint filter requires SHOW CONSTRAINTS".into(),
+                });
+            }
+            if role_options.is_some() && *kind != AdminCommandKind::Roles {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_SHOW_ROLE_OPTIONS",
+                    message: "role options require SHOW ROLES".into(),
+                });
+            }
+            if let Some(options) = privilege_options {
+                if *kind != AdminCommandKind::Privileges
+                    || (options.all && options.subject.is_some())
+                    || (options.as_revoke_commands && !options.as_commands)
+                    || matches!(&options.subject, Some(ShowPrivilegeSubject::Role(names)) if names.is_empty())
+                {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_SHOW_PRIVILEGE_OPTIONS",
+                        message: "invalid scope or output options for SHOW PRIVILEGES".into(),
+                    });
+                }
+                if let Some(ShowPrivilegeSubject::Role(names) | ShowPrivilegeSubject::User(names)) =
+                    &options.subject
+                {
+                    for name in names {
+                        if let DatabaseTarget::Parameter(parameter) = name {
+                            check_database_parameter(parameter, schema, issues);
+                        }
+                    }
+                }
+            }
+            check_string_targets(
+                setting_targets,
+                ("setting name", "setting names"),
+                bindings,
+                schema,
+                issues,
+            );
+            let mut result_bindings = bindings.clone();
+            result_bindings.extend(show_result_columns(
+                *kind,
+                database_target.as_ref(),
+                *role_options,
+                privilege_options.as_ref(),
+                *yield_all,
+                yields,
+            ));
+            let mut yield_bindings = result_bindings.clone();
+            yield_bindings.extend(yields.iter().map(|item| item.field.clone()));
+            if let Some(page) = yield_page {
+                if !*yield_all && yields.is_empty() {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "MISSING_SHOW_YIELD",
+                        message: "SHOW YIELD pagination requires YIELD columns".into(),
+                    });
+                }
+                check_show_order_by(None, false, &page.order_by, &yield_bindings, schema, issues);
+                check_show_paging(page.skip.as_ref(), page.limit.as_ref(), schema, issues);
+            }
+            if let Some(predicate) = predicate {
+                check_expr(predicate, &yield_bindings, schema, issues);
+                expect_type_with(
+                    predicate,
+                    &CypherType::Boolean,
+                    "SHOW WHERE",
+                    schema,
+                    issues,
+                );
+            }
+            let aggregates =
+                check_show_projection(projection.as_ref(), &result_bindings, schema, issues);
+            check_show_order_by(
+                projection.as_ref(),
+                aggregates,
+                order_by,
+                if projection.is_some() {
+                    &result_bindings
+                } else {
+                    &yield_bindings
+                },
+                schema,
+                issues,
+            );
+            check_show_paging(skip.as_ref(), limit.as_ref(), schema, issues);
+        }
+        Clause::AdminCommand(AdminCommand::TerminateTransactions) => {
+            issues.push(SemIssue {
+                severity: SemSeverity::Error,
+                code: "MISSING_TRANSACTION_TARGET",
+                message: "TERMINATE TRANSACTIONS requires a transaction ID".into(),
+            });
+        }
+        Clause::AdminCommand(AdminCommand::TerminateTransactionsById { targets }) => {
+            if targets.is_empty() {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "MISSING_TRANSACTION_TARGET",
+                    message: "TERMINATE TRANSACTIONS requires a transaction ID".into(),
+                });
+            }
+            check_string_targets(
+                targets,
+                ("transaction ID", "transaction IDs"),
+                bindings,
+                schema,
+                issues,
+            );
+        }
+        Clause::AdminCommand(AdminCommand::DatabaseLifecycle {
+            operation,
+            target,
+            wait,
+        }) => {
+            if let DatabaseTarget::Parameter(name) = target {
+                check_database_parameter(name, schema, issues);
+            }
+            if matches!(wait, Some(DatabaseWait::Wait { seconds: Some(seconds) }) if *seconds < 0) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_DATABASE_WAIT",
+                    message: "database WAIT requires a non-negative number of seconds".into(),
+                });
+            }
+            match operation {
+                DatabaseOperation::CreateWithOptions(options) => {
+                    check_database_create_options(options, schema, issues);
+                }
+                DatabaseOperation::Alter { changes, .. } => {
+                    check_database_alter_changes(changes, schema, issues);
+                }
+                _ => {}
+            }
+        }
+        Clause::AdminCommand(AdminCommand::LocalAlias { name, operation }) => {
+            if let DatabaseTarget::Parameter(name) = name {
+                check_database_parameter(name, schema, issues);
+            }
+            let (target, properties, invalid) = match operation.as_ref() {
+                LocalAliasOperation::Create {
+                    target,
+                    properties,
+                    if_not_exists,
+                    or_replace,
+                } => (
+                    Some(target),
+                    properties.as_ref(),
+                    *if_not_exists && *or_replace,
+                ),
+                LocalAliasOperation::Alter {
+                    target, properties, ..
+                } => (
+                    target.as_ref(),
+                    properties.as_ref(),
+                    target.is_none() && properties.is_none(),
+                ),
+                LocalAliasOperation::Drop { .. } => (None, None, false),
+            };
+            if invalid {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_LOCAL_ALIAS_OPERATION",
+                    message: "local alias operation has conflicting modifiers or lacks changes"
+                        .into(),
+                });
+            }
+            if let Some(DatabaseTarget::Parameter(name)) = target {
+                check_database_parameter(name, schema, issues);
+            }
+            if let Some(properties) = properties {
+                if !matches!(properties, Expr::Map(_) | Expr::Param(_)) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_ALIAS_PROPERTIES",
+                        message: "alias PROPERTIES requires a map literal or parameter".into(),
+                    });
+                }
+                check_expr(properties, &HashSet::new(), schema, issues);
+                expect_type_with(
+                    properties,
+                    &CypherType::Map,
+                    "alias PROPERTIES",
+                    schema,
+                    issues,
+                );
+            }
+        }
+        Clause::AdminCommand(_) => {}
         Clause::Match(m) => {
             for p in &m.patterns {
                 check_pattern(p, bindings, schema, issues);
@@ -443,6 +1537,125 @@ fn check_clause<S: Schema + ?Sized>(
             for p in &c.patterns {
                 check_pattern(p, bindings, schema, issues);
             }
+        }
+        Clause::Insert(c) => {
+            check_insert_patterns(&c.patterns, bindings, schema, issues);
+        }
+        Clause::Replace(c) => {
+            for pattern in &c.patterns {
+                check_pattern(pattern, bindings, schema, issues);
+            }
+        }
+        Clause::QueryBlock(clauses) => {
+            return Some(check_query_segments(clauses, bindings.clone(), false, schema, issues).1);
+        }
+        Clause::Subquery(clauses) | Clause::OptionalSubquery(clauses) => {
+            return check_subquery(clauses, bindings, schema, issues);
+        }
+        Clause::SubqueryInTransactions {
+            clauses,
+            concurrent,
+            batch_size,
+            batch_size_parameter,
+            concurrency,
+            concurrency_parameter,
+            on_error,
+            status_variable,
+            disjoint,
+        } => {
+            for (parameter, context) in [
+                (batch_size_parameter, "transaction batch size"),
+                (concurrency_parameter, "transaction concurrency"),
+            ] {
+                if let Some(actual) = parameter
+                    .as_deref()
+                    .and_then(|name| schema.parameter_type(name))
+                {
+                    if !matches!(actual, CypherType::Integer | CypherType::Any) {
+                        push_type_error(context, "INTEGER", &actual.to_string(), issues);
+                    }
+                }
+            }
+            if matches!(batch_size, Some(0)) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_TRANSACTION_BATCH_SIZE",
+                    message: "transaction batch size must be greater than zero".into(),
+                });
+            }
+            if matches!(concurrency, Some(0)) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_TRANSACTION_CONCURRENCY",
+                    message: "transaction concurrency must be greater than zero".into(),
+                });
+            }
+            let (scope, clauses) = subquery_body(clauses);
+            let mut subquery_bindings = subquery_bindings(scope, bindings, issues);
+            if let Some(variable) = status_variable {
+                if !matches!(
+                    on_error,
+                    Some(TransactionErrorMode::Continue | TransactionErrorMode::Break)
+                        | Some(TransactionErrorMode::Retry {
+                            fallback: TransactionRetryFallback::Continue
+                                | TransactionRetryFallback::Break,
+                            ..
+                        })
+                ) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_TRANSACTION_STATUS_MODE",
+                        message: "REPORT STATUS requires CONTINUE or BREAK as the error action or retry fallback".into(),
+                    });
+                }
+                subquery_bindings.remove(variable);
+            }
+            if let Some(TransactionErrorMode::Retry {
+                seconds: Some(seconds),
+                ..
+            }) = on_error
+            {
+                check_expr(seconds, &HashSet::new(), schema, issues);
+                expect_numeric(
+                    &infer_expression_type_with(seconds, schema),
+                    "ON ERROR RETRY duration",
+                    issues,
+                );
+                if numeric_literal(seconds).is_some_and(|value| value < 0.0) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "INVALID_TRANSACTION_RETRY_DURATION",
+                        message: "transaction retry duration must be non-negative".into(),
+                    });
+                }
+            }
+            if disjoint.is_some() && !concurrent {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_TRANSACTION_DISJOINT_MODE",
+                    message: "DISJOINT BY requires CONCURRENT TRANSACTIONS".into(),
+                });
+            }
+            if let Some(TransactionDisjoint::Expressions(expressions)) = disjoint {
+                for expression in expressions {
+                    check_expr(expression, &subquery_bindings, schema, issues);
+                }
+            }
+            check_subquery_outputs(clauses, issues);
+            check_transaction_output_names(clauses, issues);
+            let (_, mut outputs) =
+                check_query_segments(clauses, subquery_bindings, scope.is_some(), schema, issues);
+            if let Some(variable) = status_variable {
+                if outputs.contains_key(variable) || bindings.contains(variable) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "DUPLICATE_SUBQUERY_OUTPUT",
+                        message: format!("transaction status column `{variable}` conflicts with an existing binding"),
+                    });
+                }
+                outputs.insert(variable.clone(), CypherType::Map);
+            }
+            return Some(outputs);
         }
         Clause::Merge(m) => {
             check_pattern(&m.pattern, bindings, schema, issues);
@@ -479,7 +1692,10 @@ fn check_clause<S: Schema + ?Sized>(
             let mut local_bindings = bindings.clone();
             local_bindings.insert(foreach.variable.clone());
             collect_bindings(&foreach.clauses, &mut local_bindings);
-            let mut local_types = HashMap::new();
+            let mut local_types: HashMap<_, _> = bindings
+                .iter()
+                .filter_map(|name| schema.variable_type(name).map(|ty| (name.clone(), ty)))
+                .collect();
             local_types.insert(
                 foreach.variable.clone(),
                 list_item_type(&infer_expression_type_with(&foreach.expression, schema)),
@@ -490,7 +1706,19 @@ fn check_clause<S: Schema + ?Sized>(
                         base: schema,
                         variables: &local_types,
                     };
-                    check_clause(clause, &local_bindings, &scoped as &dyn Schema, issues);
+                    let insert_bindings;
+                    let clause_bindings = if matches!(clause, Clause::Insert(_)) {
+                        insert_bindings = local_types.keys().cloned().collect();
+                        &insert_bindings
+                    } else {
+                        &local_bindings
+                    };
+                    if let Some(outputs) =
+                        check_clause(clause, clause_bindings, &scoped as &dyn Schema, issues)
+                    {
+                        local_bindings.extend(outputs.keys().cloned());
+                        local_types.extend(outputs);
+                    }
                 }
                 let snapshot = local_types.clone();
                 let update_schema = ScopedSchema {
@@ -530,6 +1758,17 @@ fn check_clause<S: Schema + ?Sized>(
             }
         }
         Clause::Call(call) => {
+            let mut yielded = HashSet::new();
+            for item in &call.yields {
+                let binding = item.binding();
+                if !yielded.insert(binding.to_owned()) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "DUPLICATE_YIELD_BINDING",
+                        message: format!("CALL YIELD defines duplicate binding `{binding}`"),
+                    });
+                }
+            }
             for argument in &call.arguments {
                 check_expr(argument, bindings, schema, issues);
             }
@@ -553,6 +1792,61 @@ fn check_clause<S: Schema + ?Sized>(
                 check_expr(&item.expr, bindings, schema, issues);
             }
         }
+        Clause::Let(items) => {
+            let mut local_types = HashMap::new();
+            let mut aliases = HashSet::new();
+            for item in items {
+                let scoped = ScopedSchema {
+                    base: schema,
+                    variables: &local_types,
+                };
+                check_expr(&item.expr, bindings, &scoped as &dyn Schema, issues);
+                if let Some(alias) = &item.alias {
+                    if !aliases.insert(alias.clone()) {
+                        issues.push(SemIssue {
+                            severity: SemSeverity::Error,
+                            code: "DUPLICATE_LET_BINDING",
+                            message: format!("LET defines duplicate binding `{alias}`"),
+                        });
+                    }
+                    local_types.insert(
+                        alias.clone(),
+                        infer_expression_type_with(&item.expr, &scoped as &dyn Schema),
+                    );
+                }
+            }
+        }
+        Clause::Use(expr) => {
+            // Graph selection is resolved by the storage adapter. A bare
+            // graph name is intentionally not treated as a variable.
+            let _ = expr;
+        }
+        Clause::When(when) => {
+            let branch_slices = when
+                .branches
+                .iter()
+                .map(|branch| branch.clauses.as_slice())
+                .collect::<Vec<_>>();
+            check_conditional_output_names(&branch_slices, when.else_branch.as_deref(), issues);
+            for branch in &when.branches {
+                check_expr(&branch.predicate, bindings, schema, issues);
+                expect_type_with(
+                    &branch.predicate,
+                    &CypherType::Boolean,
+                    "WHEN",
+                    schema,
+                    issues,
+                );
+                check_subquery_outputs(&branch.clauses, issues);
+                check_query_segments(&branch.clauses, bindings.clone(), true, schema, issues);
+            }
+            if let Some(branch) = &when.else_branch {
+                check_subquery_outputs(branch, issues);
+                check_query_segments(branch, bindings.clone(), true, schema, issues);
+            }
+        }
+        Clause::Finish => {}
+        Clause::Next | Clause::SubqueryScope(_) => {}
         Clause::OrderBy(items) => {
             for item in items {
                 check_expr(&item.expr, bindings, schema, issues);
@@ -564,6 +1858,7 @@ fn check_clause<S: Schema + ?Sized>(
         }
         Clause::Union(_) => {}
     }
+    None
 }
 
 fn check_schema_command<S: Schema + ?Sized>(
@@ -571,6 +1866,66 @@ fn check_schema_command<S: Schema + ?Sized>(
     schema: &S,
     issues: &mut Vec<SemIssue>,
 ) {
+    let properties = match command {
+        SchemaCommand::CreateIndex { properties, .. }
+        | SchemaCommand::CreateNamedIndex { properties, .. }
+        | SchemaCommand::CreateRangeIndex { properties, .. }
+        | SchemaCommand::CreateFulltextIndex { properties, .. } => Some(properties),
+        _ => None,
+    };
+    if let Some(properties) = properties {
+        let mut seen = HashSet::new();
+        for property in properties {
+            if !seen.insert(property) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "DUPLICATE_INDEX_PROPERTY",
+                    message: format!("index contains duplicate property `{property}`"),
+                });
+            }
+        }
+    }
+    if let SchemaCommand::CreateVectorIndex {
+        dimensions,
+        similarity_function,
+        ..
+    } = command
+    {
+        if *dimensions == Some(0) {
+            issues.push(SemIssue {
+                severity: SemSeverity::Error,
+                code: "INVALID_VECTOR_DIMENSIONS",
+                message: "vector index dimensions must be greater than zero".into(),
+            });
+        }
+        if let Some(function) = similarity_function {
+            let valid = ["cosine", "euclidean"];
+            if !valid.iter().any(|name| name.eq_ignore_ascii_case(function)) {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_VECTOR_SIMILARITY",
+                    message: format!("unsupported vector similarity function `{function}`"),
+                });
+            }
+        }
+    }
+    let options = match command {
+        SchemaCommand::CreateNamedIndex { options, .. }
+        | SchemaCommand::CreateRangeIndex { options, .. }
+        | SchemaCommand::CreateTextIndex { options, .. }
+        | SchemaCommand::CreatePointIndex { options, .. }
+        | SchemaCommand::CreateFulltextIndex { options, .. }
+        | SchemaCommand::CreateVectorIndex { options, .. } => options.as_ref(),
+        _ => None,
+    };
+    if let Some(options) = options {
+        check_index_options(
+            options,
+            matches!(command, SchemaCommand::CreateVectorIndex { .. }),
+            schema,
+            issues,
+        );
+    }
     let (variable, expression) = match command {
         SchemaCommand::CreateNodeConstraint {
             variable,
@@ -592,10 +1947,246 @@ fn check_schema_command<S: Schema + ?Sized>(
             expression,
             ..
         } => (variable, expression),
-        SchemaCommand::CreateIndex { .. } | SchemaCommand::DropIndex { .. } => return,
+        SchemaCommand::CreateIndex { .. }
+        | SchemaCommand::DropIndex { .. }
+        | SchemaCommand::CreateNamedIndex { .. }
+        | SchemaCommand::DropNamedIndex { .. }
+        | SchemaCommand::CreateNamedNodeConstraint { .. } => return,
+        SchemaCommand::CreateNamedRelationshipConstraint { .. }
+        | SchemaCommand::DropNamedConstraint { .. }
+        | SchemaCommand::CreateVectorIndex { .. } => return,
+        SchemaCommand::CreateTextIndex { .. }
+        | SchemaCommand::CreatePointIndex { .. }
+        | SchemaCommand::CreateRangeIndex { .. } => return,
+        SchemaCommand::CreateFulltextIndex { .. } => return,
     };
     let bindings = [variable.clone()].into_iter().collect();
     check_expr(expression, &bindings, schema, issues);
+}
+
+fn check_database_create_options<S: Schema + ?Sized>(
+    options: &DatabaseCreateOptions,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    let structural_error = |message: &str| SemIssue {
+        severity: SemSeverity::Error,
+        code: "INVALID_DATABASE_CREATE_OPTION",
+        message: message.into(),
+    };
+    if options.or_replace && options.if_not_exists {
+        issues.push(structural_error(
+            "CREATE DATABASE cannot combine OR REPLACE and IF NOT EXISTS",
+        ));
+    }
+    if let Some(value) = &options.options {
+        if !matches!(value, Expr::Map(_) | Expr::Param(_)) {
+            issues.push(structural_error(
+                "database OPTIONS requires a map literal or parameter",
+            ));
+        }
+        check_expr(value, &HashSet::new(), schema, issues);
+        expect_type_with(value, &CypherType::Map, "database OPTIONS", schema, issues);
+    }
+    if let Some(topology) = &options.topology {
+        if options.composite {
+            issues.push(structural_error("TOPOLOGY requires a standard database"));
+        }
+        check_database_topology(topology, schema, issues);
+    }
+}
+
+fn check_database_alter_changes<S: Schema + ?Sized>(
+    changes: &DatabaseAlterChanges,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    let empty = match changes {
+        DatabaseAlterChanges::Set(settings) => {
+            settings.access.is_none()
+                && settings.topology.is_none()
+                && settings.default_language.is_none()
+                && settings.options.is_empty()
+        }
+        DatabaseAlterChanges::RemoveOptions(names) => names.is_empty(),
+    };
+    if empty {
+        issues.push(SemIssue {
+            severity: SemSeverity::Error,
+            code: "MISSING_DATABASE_ALTER_ACTION",
+            message: "ALTER DATABASE requires at least one action".into(),
+        });
+        return;
+    }
+    let names = match changes {
+        DatabaseAlterChanges::Set(settings) => {
+            if let Some(topology) = &settings.topology {
+                check_database_topology(topology, schema, issues);
+            }
+            let no_bindings = HashSet::new();
+            for (_, value) in &settings.options {
+                check_expr(value, &no_bindings, schema, issues);
+            }
+            settings
+                .options
+                .iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        }
+        DatabaseAlterChanges::RemoveOptions(names) => names.iter().collect(),
+    };
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            issues.push(SemIssue {
+                severity: SemSeverity::Error,
+                code: "DUPLICATE_DATABASE_OPTION",
+                message: format!("duplicate ALTER DATABASE option `{name}`"),
+            });
+        }
+    }
+}
+
+fn check_database_topology<S: Schema + ?Sized>(
+    topology: &DatabaseTopology,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    if topology.primaries.is_none() && topology.secondaries.is_none() {
+        issues.push(SemIssue {
+            severity: SemSeverity::Error,
+            code: "INVALID_DATABASE_TOPOLOGY",
+            message: "TOPOLOGY requires at least one replica count".into(),
+        });
+    }
+    for (count, minimum, role) in [
+        (&topology.primaries, 1, "PRIMARY"),
+        (&topology.secondaries, 0, "SECONDARY"),
+    ] {
+        match count {
+            Some(DatabaseReplicaCount::Parameter(name)) => {
+                if let Some(ty) = schema.parameter_type(name) {
+                    if !matches!(ty, CypherType::Integer | CypherType::Any) {
+                        push_type_error(role, "INTEGER", &ty.to_string(), issues);
+                    }
+                }
+            }
+            Some(DatabaseReplicaCount::Literal(value))
+                if !(minimum..=i32::MAX as u32).contains(value) =>
+            {
+                issues.push(SemIssue {
+                    severity: SemSeverity::Error,
+                    code: "INVALID_DATABASE_TOPOLOGY",
+                    message: format!("TOPOLOGY {role} count is out of range"),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_index_options<S: Schema + ?Sized>(
+    options: &Expr,
+    vector: bool,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    check_expr(options, &HashSet::new(), schema, issues);
+    expect_type_with(options, &CypherType::Map, "index OPTIONS", schema, issues);
+    let Expr::Map(entries) = options else {
+        return;
+    };
+    let mut keys = HashSet::new();
+    for (key, value) in entries {
+        let canonical_key = key.to_ascii_lowercase();
+        if !keys.insert(canonical_key.clone()) {
+            index_option_error(
+                "DUPLICATE_INDEX_OPTION",
+                format!("duplicate index option `{key}`"),
+                issues,
+            );
+            continue;
+        }
+        match canonical_key.as_str() {
+            "indexprovider" => {
+                expect_type_with(value, &CypherType::String, key, schema, issues);
+            }
+            "indexconfig" => {
+                expect_type_with(value, &CypherType::Map, key, schema, issues);
+                if let Expr::Map(settings) = value {
+                    let mut config_keys = HashSet::new();
+                    for (setting, value) in settings {
+                        if !config_keys.insert(setting) {
+                            index_option_error(
+                                "DUPLICATE_INDEX_OPTION",
+                                format!("duplicate index setting `{setting}`"),
+                                issues,
+                            );
+                        } else if vector {
+                            check_vector_setting(setting, value, schema, issues);
+                        }
+                    }
+                }
+            }
+            _ => index_option_error(
+                "UNKNOWN_INDEX_OPTION",
+                format!("unknown index option `{key}`"),
+                issues,
+            ),
+        }
+    }
+}
+
+fn check_vector_setting<S: Schema + ?Sized>(
+    key: &str,
+    value: &Expr,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    match key {
+        "vector.dimensions" => {
+            expect_type_with(value, &CypherType::Integer, key, schema, issues);
+            if matches!(value, Expr::Literal(Literal::Int(n)) if *n <= 0)
+                || matches!(value, Expr::Unary { op: UnOp::Neg, operand } if matches!(operand.as_ref(), Expr::Literal(Literal::Int(n)) if *n >= 0))
+            {
+                index_option_error(
+                    "INVALID_VECTOR_DIMENSIONS",
+                    format!("`{key}` must be greater than zero"),
+                    issues,
+                );
+            }
+        }
+        "vector.similarity_function" => {
+            expect_type_with(value, &CypherType::String, key, schema, issues);
+            if let Expr::Literal(Literal::String(function)) = value {
+                if !["cosine", "euclidean"]
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(function))
+                {
+                    index_option_error(
+                        "INVALID_VECTOR_SIMILARITY",
+                        format!("unsupported vector similarity function `{function}`"),
+                        issues,
+                    );
+                }
+            }
+        }
+        "vector.quantization.enabled" => {
+            expect_type_with(value, &CypherType::Boolean, key, schema, issues);
+        }
+        "vector.hnsw.m" | "vector.hnsw.ef_construction" => {
+            expect_type_with(value, &CypherType::Integer, key, schema, issues);
+        }
+        _ => {}
+    }
+}
+
+fn index_option_error(code: &'static str, message: String, issues: &mut Vec<SemIssue>) {
+    issues.push(SemIssue {
+        severity: SemSeverity::Error,
+        code,
+        message,
+    });
 }
 
 fn check_match_hint<S: Schema + ?Sized>(
@@ -661,6 +2252,41 @@ fn check_pattern<S: Schema + ?Sized>(
     for chain in &pattern.chain {
         check_rel_pattern(&chain.rel, bindings, schema, issues);
         check_node_pattern(&chain.node, bindings, schema, issues);
+    }
+}
+
+fn check_insert_patterns<S: Schema + ?Sized>(
+    patterns: &[Pattern],
+    bindings: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+) {
+    let mut created = HashSet::new();
+    for pattern in patterns {
+        add_pattern_bindings(pattern, &mut created);
+    }
+    created.retain(|name| !bindings.contains(name));
+    for pattern in patterns {
+        check_pattern(pattern, bindings, schema, issues);
+        for properties in std::iter::once(&pattern.anchor.properties).chain(
+            pattern
+                .chain
+                .iter()
+                .flat_map(|chain| [&chain.rel.properties, &chain.node.properties]),
+        ) {
+            for (_, value) in properties {
+                let references = crate::prune::insert_property_references(value, &created);
+                for name in created.intersection(&references) {
+                    issues.push(SemIssue {
+                        severity: SemSeverity::Error,
+                        code: "invalid-entity-reference",
+                        message: format!(
+                            "entity `{name}` cannot be referenced in INSERT properties"
+                        ),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -764,6 +2390,24 @@ fn check_expr<S: Schema + ?Sized>(
     schema: &S,
     issues: &mut Vec<SemIssue>,
 ) {
+    check_expr_with(expr, bindings, schema, issues, &mut |_, _| false);
+}
+
+fn check_expr_with<S: Schema + ?Sized>(
+    expr: &Expr,
+    bindings: &HashSet<String>,
+    schema: &S,
+    issues: &mut Vec<SemIssue>,
+    visit: &mut dyn FnMut(&Expr, &mut Vec<SemIssue>) -> bool,
+) {
+    if visit(expr, issues) {
+        return;
+    }
+    macro_rules! check_child {
+        ($expr:expr, $bindings:expr, $schema:expr, $issues:expr) => {
+            check_expr_with($expr, $bindings, $schema, $issues, visit)
+        };
+    }
     match expr {
         Expr::Variable(name) => {
             if !bindings.contains(name) {
@@ -776,9 +2420,9 @@ fn check_expr<S: Schema + ?Sized>(
                 });
             }
         }
-        Expr::Property { base, .. } => check_expr(base, bindings, schema, issues),
+        Expr::Property { base, .. } => check_child!(base, bindings, schema, issues),
         Expr::LabelPredicate { expression, labels } => {
-            check_expr(expression, bindings, schema, issues);
+            check_child!(expression, bindings, schema, issues);
             for label in labels {
                 if !schema.has_label(label) {
                     issues.push(SemIssue {
@@ -790,27 +2434,27 @@ fn check_expr<S: Schema + ?Sized>(
             }
         }
         Expr::Subscript { base, index } => {
-            check_expr(base, bindings, schema, issues);
-            check_expr(index, bindings, schema, issues);
+            check_child!(base, bindings, schema, issues);
+            check_child!(index, bindings, schema, issues);
         }
         Expr::Slice { base, start, end } => {
-            check_expr(base, bindings, schema, issues);
+            check_child!(base, bindings, schema, issues);
             if let Some(start) = start {
-                check_expr(start, bindings, schema, issues);
+                check_child!(start, bindings, schema, issues);
             }
             if let Some(end) = end {
-                check_expr(end, bindings, schema, issues);
+                check_child!(end, bindings, schema, issues);
             }
         }
         Expr::MapProjection { base, items } => {
-            check_expr(base, bindings, schema, issues);
+            check_child!(base, bindings, schema, issues);
             for item in items {
                 match item {
                     MapProjectionItem::Literal { value, .. } => {
-                        check_expr(value, bindings, schema, issues);
+                        check_child!(value, bindings, schema, issues);
                     }
                     MapProjectionItem::Variable(variable) => {
-                        check_expr(&Expr::Variable(variable.clone()), bindings, schema, issues);
+                        check_child!(&Expr::Variable(variable.clone()), bindings, schema, issues);
                     }
                     MapProjectionItem::Property(_) | MapProjectionItem::AllProperties => {}
                 }
@@ -821,7 +2465,7 @@ fn check_expr<S: Schema + ?Sized>(
         } => {
             if let FunctionArguments::Expressions(arguments) = arguments {
                 for argument in arguments {
-                    check_expr(argument, bindings, schema, issues);
+                    check_child!(argument, bindings, schema, issues);
                 }
             }
             check_function_signature(name, arguments, schema, issues);
@@ -832,7 +2476,7 @@ fn check_expr<S: Schema + ?Sized>(
             predicate,
             projection,
         } => {
-            check_expr(source, bindings, schema, issues);
+            check_child!(source, bindings, schema, issues);
             let mut local_bindings = bindings.clone();
             local_bindings.insert(variable.clone());
             let mut local_types = HashMap::new();
@@ -845,7 +2489,7 @@ fn check_expr<S: Schema + ?Sized>(
                 variables: &local_types,
             };
             if let Some(predicate) = predicate {
-                check_expr(predicate, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(predicate, &local_bindings, &scoped as &dyn Schema, issues);
                 expect_type_with(
                     predicate,
                     &CypherType::Boolean,
@@ -855,7 +2499,7 @@ fn check_expr<S: Schema + ?Sized>(
                 );
             }
             if let Some(projection) = projection {
-                check_expr(projection, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(projection, &local_bindings, &scoped as &dyn Schema, issues);
             }
         }
         Expr::CollectionPredicate {
@@ -864,7 +2508,7 @@ fn check_expr<S: Schema + ?Sized>(
             predicate,
             ..
         } => {
-            check_expr(source, bindings, schema, issues);
+            check_child!(source, bindings, schema, issues);
             let mut local_bindings = bindings.clone();
             local_bindings.insert(variable.clone());
             let mut local_types = HashMap::new();
@@ -877,7 +2521,7 @@ fn check_expr<S: Schema + ?Sized>(
                 variables: &local_types,
             };
             if let Some(predicate) = predicate {
-                check_expr(predicate, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(predicate, &local_bindings, &scoped as &dyn Schema, issues);
                 expect_type_with(
                     predicate,
                     &CypherType::Boolean,
@@ -909,7 +2553,7 @@ fn check_expr<S: Schema + ?Sized>(
                 variables: &local_types,
             };
             if let Some(predicate) = predicate {
-                check_expr(predicate, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(predicate, &local_bindings, &scoped as &dyn Schema, issues);
                 expect_type_with(
                     predicate,
                     &CypherType::Boolean,
@@ -918,7 +2562,7 @@ fn check_expr<S: Schema + ?Sized>(
                     issues,
                 );
             }
-            check_expr(projection, &local_bindings, &scoped as &dyn Schema, issues);
+            check_child!(projection, &local_bindings, &scoped as &dyn Schema, issues);
         }
         Expr::PatternExpression { pattern } => {
             check_pattern(pattern, bindings, schema, issues);
@@ -929,7 +2573,7 @@ fn check_expr<S: Schema + ?Sized>(
             source,
             predicate,
         } => {
-            check_expr(source, bindings, schema, issues);
+            check_child!(source, bindings, schema, issues);
             let mut local_bindings = bindings.clone();
             local_bindings.insert(variable.clone());
             let mut local_types = HashMap::new();
@@ -942,7 +2586,7 @@ fn check_expr<S: Schema + ?Sized>(
                 variables: &local_types,
             };
             if let Some(predicate) = predicate {
-                check_expr(predicate, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(predicate, &local_bindings, &scoped as &dyn Schema, issues);
                 expect_type_with(
                     predicate,
                     &CypherType::Boolean,
@@ -957,7 +2601,7 @@ fn check_expr<S: Schema + ?Sized>(
             source,
             projection,
         } => {
-            check_expr(source, bindings, schema, issues);
+            check_child!(source, bindings, schema, issues);
             let mut local_bindings = bindings.clone();
             local_bindings.insert(variable.clone());
             let mut local_types = HashMap::new();
@@ -970,7 +2614,7 @@ fn check_expr<S: Schema + ?Sized>(
                 variables: &local_types,
             };
             if let Some(projection) = projection {
-                check_expr(projection, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(projection, &local_bindings, &scoped as &dyn Schema, issues);
             }
         }
         Expr::Reduce {
@@ -980,8 +2624,8 @@ fn check_expr<S: Schema + ?Sized>(
             source,
             expression,
         } => {
-            check_expr(initial, bindings, schema, issues);
-            check_expr(source, bindings, schema, issues);
+            check_child!(initial, bindings, schema, issues);
+            check_child!(source, bindings, schema, issues);
             let mut local_bindings = bindings.clone();
             local_bindings.insert(accumulator.clone());
             local_bindings.insert(variable.clone());
@@ -999,7 +2643,7 @@ fn check_expr<S: Schema + ?Sized>(
                     base: schema,
                     variables: &local_types,
                 };
-                check_expr(expression, &local_bindings, &scoped as &dyn Schema, issues);
+                check_child!(expression, &local_bindings, &scoped as &dyn Schema, issues);
             }
         }
         Expr::Case {
@@ -1008,35 +2652,38 @@ fn check_expr<S: Schema + ?Sized>(
             else_expr,
         } => {
             if let Some(operand) = operand {
-                check_expr(operand, bindings, schema, issues);
+                check_child!(operand, bindings, schema, issues);
             }
             for alternative in alternatives {
-                check_expr(&alternative.when, bindings, schema, issues);
-                check_expr(&alternative.then, bindings, schema, issues);
+                check_child!(&alternative.when, bindings, schema, issues);
+                check_child!(&alternative.then, bindings, schema, issues);
             }
             if let Some(else_expr) = else_expr {
-                check_expr(else_expr, bindings, schema, issues);
+                check_child!(else_expr, bindings, schema, issues);
             }
         }
         Expr::ComparisonChain { arguments, .. } => {
             for argument in arguments {
-                check_expr(argument, bindings, schema, issues);
+                check_child!(argument, bindings, schema, issues);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            check_expr(lhs, bindings, schema, issues);
-            check_expr(rhs, bindings, schema, issues);
+            check_child!(lhs, bindings, schema, issues);
+            check_child!(rhs, bindings, schema, issues);
         }
-        Expr::Unary { operand, .. } => check_expr(operand, bindings, schema, issues),
+        Expr::Unary { operand, .. } => check_child!(operand, bindings, schema, issues),
         Expr::List(items) => {
             for item in items {
-                check_expr(item, bindings, schema, issues);
+                check_child!(item, bindings, schema, issues);
             }
         }
         Expr::Map(entries) => {
             for (_k, v) in entries {
-                check_expr(v, bindings, schema, issues);
+                check_child!(v, bindings, schema, issues);
             }
+        }
+        Expr::Subquery { clauses, .. } => {
+            check_subquery(clauses, bindings, schema, issues);
         }
         Expr::Literal(_) | Expr::Param(_) => {}
     }
@@ -1364,6 +3011,22 @@ fn expect_known_type(
     }
 }
 
+fn numeric_literal(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal(Literal::Int(value)) => Some(*value as f64),
+        Expr::Literal(Literal::Float(value)) => Some(*value),
+        Expr::Unary {
+            op: UnOp::Pos,
+            operand,
+        } => numeric_literal(operand),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => numeric_literal(operand).map(|value| -value),
+        _ => None,
+    }
+}
+
 fn expect_numeric(actual: &CypherType, context: &str, issues: &mut Vec<SemIssue>) {
     if !actual.is_numeric() && !matches!(actual, CypherType::Null) {
         push_type_error(context, "INTEGER or FLOAT", &actual.to_string(), issues);
@@ -1481,6 +3144,10 @@ pub fn infer_expression_type_with<S: Schema + ?Sized>(expr: &Expr, schema: &S) -
         Expr::FunctionCall {
             name, arguments, ..
         } => infer_function_type(name, arguments, schema),
+        Expr::Subquery { kind, .. } => match kind {
+            SubqueryExprKind::Exists => CypherType::Boolean,
+            SubqueryExprKind::Count => CypherType::Integer,
+        },
         Expr::Binary { op, lhs, rhs } => infer_binary_type(*op, lhs, rhs, schema),
         Expr::Unary { op, operand } => match op {
             UnOp::Not | UnOp::IsNull | UnOp::IsNotNull => CypherType::Boolean,

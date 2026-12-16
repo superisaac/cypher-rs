@@ -47,6 +47,7 @@ struct ParsedStatement {
 }
 
 fn walk_statement(pair: Pair<Rule>) -> Result<ParsedStatement, ParseError> {
+    let statement = pair.clone();
     let mut options = Vec::new();
     let mut clauses = Vec::new();
     for inner in pair.into_inner() {
@@ -55,13 +56,90 @@ fn walk_statement(pair: Pair<Rule>) -> Result<ParsedStatement, ParseError> {
             Rule::profile_option => options.push(QueryOption::Profile),
             Rule::cypher_option => options.push(walk_cypher_option(inner)?),
             Rule::query_option => options.push(walk_query_option(inner)?),
+            Rule::create_vector_index_command
+            | Rule::create_text_index_command
+            | Rule::create_point_index_command
+            | Rule::create_range_index_command
+            | Rule::create_fulltext_index_command
+            | Rule::create_named_index_command
+            | Rule::drop_named_index_command
+            | Rule::create_named_constraint_command
+            | Rule::create_named_rel_constraint_command
+            | Rule::drop_named_constraint_command => {
+                clauses.push(Clause::SchemaCommand(walk_named_index_command(inner)?));
+            }
             Rule::create_index_command | Rule::drop_index_command => {
                 clauses.push(Clause::SchemaCommand(walk_index_command(inner)?));
             }
             Rule::create_constraint_command | Rule::drop_constraint_command => {
                 clauses.push(Clause::SchemaCommand(walk_constraint_command(inner)?));
             }
+            Rule::admin_command => clauses.push(Clause::AdminCommand(walk_admin_command(inner)?)),
             _ => clauses.push(walk_clause(inner)?),
+        }
+    }
+    let version_count = options
+        .iter()
+        .filter(|option| {
+            matches!(
+                option,
+                QueryOption::Cypher {
+                    version: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    if version_count > 1 {
+        return Err(ParseError::Unexpected(
+            "a statement may contain only one CYPHER version declaration".into(),
+        ));
+    }
+    let explain_count = options
+        .iter()
+        .filter(|option| matches!(option, QueryOption::Explain))
+        .count();
+    let profile_count = options
+        .iter()
+        .filter(|option| matches!(option, QueryOption::Profile))
+        .count();
+    let periodic_commit_count = options
+        .iter()
+        .filter(|option| matches!(option, QueryOption::UsingPeriodicCommit { .. }))
+        .count();
+    if explain_count > 1 || profile_count > 1 || periodic_commit_count > 1 {
+        return Err(ParseError::Unexpected(
+            "a statement may contain only one EXPLAIN, PROFILE, and USING PERIODIC COMMIT option"
+                .into(),
+        ));
+    }
+    if let Some(version) = options.iter().find_map(|option| match option {
+        QueryOption::Cypher {
+            version: Some(version),
+            ..
+        } => Some(version.as_str()),
+        _ => None,
+    }) {
+        if cypher_major_version(version) != Some(25) {
+            if let Some(span) = cypher25_syntax_span(statement.clone()) {
+                return Err(pest::error::Error::new_from_span(
+                    pest::error::ErrorVariant::CustomError {
+                        message: format!("Cypher 25 syntax requires CYPHER 25, found `{version}`"),
+                    },
+                    span,
+                )
+                .into());
+            }
+        } else if let Some(span) = unscoped_call_with_next(statement) {
+            return Err(pest::error::Error::new_from_span(
+                pest::error::ErrorVariant::CustomError {
+                    message:
+                        "CALL containing NEXT requires a variable scope clause, such as CALL ()"
+                            .into(),
+                },
+                span,
+            )
+            .into());
         }
     }
     if matches!(clauses.as_slice(), [Clause::SchemaCommand(_)]) {
@@ -69,6 +147,949 @@ fn walk_statement(pair: Pair<Rule>) -> Result<ParsedStatement, ParseError> {
     }
     validate_clause_placement(&clauses)?;
     Ok(ParsedStatement { options, clauses })
+}
+
+fn unscoped_call_with_next(pair: Pair<'_, Rule>) -> Option<pest::Span<'_>> {
+    fn contains_next(pair: Pair<'_, Rule>) -> bool {
+        match pair.as_rule() {
+            Rule::next_clause => true,
+            Rule::call_clause | Rule::subquery_expression => false,
+            _ => pair.into_inner().any(contains_next),
+        }
+    }
+
+    if matches!(
+        pair.as_rule(),
+        Rule::call_subquery | Rule::optional_call_subquery
+    ) && !pair
+        .clone()
+        .into_inner()
+        .any(|part| part.as_rule() == Rule::call_scope)
+        && pair.clone().into_inner().any(contains_next)
+    {
+        return Some(pair.as_span());
+    }
+    pair.into_inner().find_map(unscoped_call_with_next)
+}
+
+fn cypher25_syntax_span(pair: Pair<'_, Rule>) -> Option<pest::Span<'_>> {
+    match pair.as_rule() {
+        Rule::query_block => Some(pair.as_span()),
+        Rule::let_clause
+        | Rule::use_clause
+        | Rule::when_branch
+        | Rule::next_clause
+        | Rule::finish_clause
+        | Rule::insert_clause
+        | Rule::replace_clause
+        | Rule::show_role_commands
+        | Rule::show_privilege_commands
+        | Rule::call_subquery
+        | Rule::optional_call_subquery
+        | Rule::subquery_expression => pair.into_inner().next().map(|keyword| keyword.as_span()),
+        _ => pair.into_inner().find_map(cypher25_syntax_span),
+    }
+}
+
+fn walk_admin_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
+    let mut kind = None;
+    let mut database_target = None;
+    let mut alias_target = None;
+    let mut yield_all = false;
+    let mut yields = Vec::new();
+    let mut yield_page = None;
+    let mut predicate = None;
+    let mut projection = None;
+    let mut order_by = Vec::new();
+    let mut skip = None;
+    let mut limit = None;
+    let mut terminate = false;
+    let mut transaction_targets = Vec::new();
+    let mut setting_targets = Vec::new();
+    let mut function_category = None;
+    let mut index_type = None;
+    let mut constraint_filter = None;
+    let mut role_options = None;
+    let mut privilege_options = None;
+    let mut executable_by = None;
+    let mut create = false;
+    let mut drop = false;
+    let mut create_user = false;
+    let mut drop_user = false;
+    let mut create_role = false;
+    let mut drop_role = false;
+    let mut command_name = None;
+    let mut permission_action = None;
+    let mut permission_names = Vec::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::database_lifecycle_command => return walk_database_lifecycle(part),
+            Rule::alter_database_command => return walk_alter_database(part),
+            Rule::alias_command => return walk_alias_command(first_inner(part, "alias command")?),
+            Rule::kw_terminate => terminate = true,
+            Rule::transaction_targets => {
+                transaction_targets = first_inner(part, "transaction IDs")?
+                    .into_inner()
+                    .map(walk_expr)
+                    .collect::<Result<_, _>>()?;
+            }
+            Rule::kw_create => create = true,
+            Rule::kw_drop => drop = true,
+            Rule::kw_grant => permission_action = Some(PermissionAction::Grant),
+            Rule::kw_deny => permission_action = Some(PermissionAction::Deny),
+            Rule::kw_revoke => permission_action = Some(PermissionAction::Revoke),
+            Rule::kw_to => {}
+            Rule::kw_user if create => create_user = true,
+            Rule::kw_user if drop => drop_user = true,
+            Rule::kw_role if create => create_role = true,
+            Rule::kw_role if drop => drop_role = true,
+            Rule::ident => {
+                let name = ident_name(part);
+                permission_names.push(name.clone());
+                command_name = Some(name);
+            }
+            Rule::show_database_target => {
+                kind = Some(AdminCommandKind::Databases);
+                database_target = walk_show_database_target(part)?;
+            }
+            Rule::kw_transactions | Rule::kw_transaction => {
+                kind = Some(AdminCommandKind::Transactions)
+            }
+            Rule::kw_indexes | Rule::kw_index => kind = Some(AdminCommandKind::Indexes),
+            Rule::show_index_type => {
+                index_type = Some(match first_inner(part, "index type")?.as_rule() {
+                    Rule::kw_all => ShowIndexType::All,
+                    Rule::kw_range => ShowIndexType::Range,
+                    Rule::kw_lookup => ShowIndexType::Lookup,
+                    Rule::kw_fulltext => ShowIndexType::Fulltext,
+                    Rule::kw_text => ShowIndexType::Text,
+                    Rule::kw_point => ShowIndexType::Point,
+                    Rule::kw_vector => ShowIndexType::Vector,
+                    rule => return Err(unexpected("index type", rule)),
+                });
+            }
+            Rule::kw_constraints | Rule::kw_constraint => {
+                kind = Some(AdminCommandKind::Constraints)
+            }
+            Rule::show_constraint_filter => {
+                constraint_filter = Some(walk_show_constraint_filter(part)?)
+            }
+            Rule::show_users_target => {
+                let mut parts = part.into_inner();
+                kind = Some(match parts.next().map(|part| part.as_rule()) {
+                    Some(Rule::kw_current) => AdminCommandKind::CurrentUser,
+                    Some(Rule::kw_user | Rule::kw_users)
+                        if parts.any(|part| part.as_rule() == Rule::kw_auth) =>
+                    {
+                        AdminCommandKind::UsersWithAuth
+                    }
+                    Some(Rule::kw_user | Rule::kw_users) => AdminCommandKind::Users,
+                    _ => return Err(ParseError::Unexpected("missing SHOW USER target".into())),
+                });
+            }
+            Rule::show_roles_target => {
+                kind = Some(AdminCommandKind::Roles);
+                let mut options = ShowRoleOptions::default();
+                for modifier in part.into_inner() {
+                    match modifier.as_rule() {
+                        Rule::kw_all => options.selection = Some(ShowRoleSelection::All),
+                        Rule::kw_populated => {
+                            options.selection = Some(ShowRoleSelection::Populated)
+                        }
+                        Rule::show_role_details => {
+                            options.details = Some(
+                                match modifier.into_inner().nth(1).map(|part| part.as_rule()) {
+                                    Some(Rule::kw_user | Rule::kw_users) => ShowRoleDetails::Users,
+                                    Some(Rule::kw_auth) => ShowRoleDetails::AuthRules,
+                                    _ => {
+                                        return Err(ParseError::Unexpected(
+                                            "missing SHOW ROLES details".into(),
+                                        ))
+                                    }
+                                },
+                            );
+                        }
+                        Rule::show_role_commands => options.as_commands = true,
+                        Rule::kw_role | Rule::kw_roles => {}
+                        rule => return Err(unexpected("SHOW ROLES modifier", rule)),
+                    }
+                }
+                if options != ShowRoleOptions::default() {
+                    role_options = Some(options);
+                }
+            }
+            Rule::show_privileges_target => {
+                let mut options = ShowPrivilegeOptions::default();
+                kind = Some(AdminCommandKind::Privileges);
+                for modifier in part.into_inner() {
+                    match modifier.as_rule() {
+                        Rule::kw_supported => kind = Some(AdminCommandKind::SupportedPrivileges),
+                        Rule::kw_all => options.all = true,
+                        Rule::show_privilege_subject => {
+                            let mut values = modifier.into_inner();
+                            let subject = values.next().ok_or_else(|| {
+                                ParseError::Unexpected("missing privilege subject".into())
+                            })?;
+                            let names =
+                                values.map(walk_database_target).collect::<Result<_, _>>()?;
+                            options.subject = Some(match subject.as_rule() {
+                                Rule::kw_role | Rule::kw_roles => ShowPrivilegeSubject::Role(names),
+                                Rule::kw_user | Rule::kw_users => ShowPrivilegeSubject::User(names),
+                                rule => return Err(unexpected("privilege subject", rule)),
+                            });
+                        }
+                        Rule::show_privilege_commands => {
+                            options.as_revoke_commands = modifier
+                                .into_inner()
+                                .any(|part| part.as_rule() == Rule::kw_revoke);
+                            options.as_commands = true;
+                        }
+                        Rule::kw_privilege | Rule::kw_privileges => {}
+                        rule => return Err(unexpected("SHOW PRIVILEGES modifier", rule)),
+                    }
+                }
+                if options != ShowPrivilegeOptions::default() {
+                    privilege_options = Some(options);
+                }
+            }
+            Rule::show_alias_target => {
+                kind = Some(AdminCommandKind::Aliases);
+                alias_target = part
+                    .into_inner()
+                    .find(|target| target.as_rule() == Rule::alias_database_name)
+                    .map(walk_database_target)
+                    .transpose()?;
+            }
+            Rule::kw_settings | Rule::kw_setting => kind = Some(AdminCommandKind::Settings),
+            Rule::setting_targets => {
+                setting_targets = part.into_inner().map(walk_expr).collect::<Result<_, _>>()?;
+            }
+            Rule::kw_privileges => kind = Some(AdminCommandKind::Privileges),
+            Rule::kw_procedures | Rule::kw_procedure => kind = Some(AdminCommandKind::Procedures),
+            Rule::kw_functions | Rule::kw_function => kind = Some(AdminCommandKind::Functions),
+            Rule::routine_function_category => {
+                function_category = Some(match first_inner(part, "function category")?.as_rule() {
+                    Rule::kw_all => ShowFunctionCategory::All,
+                    Rule::kw_built => ShowFunctionCategory::BuiltIn,
+                    Rule::kw_user => ShowFunctionCategory::UserDefined,
+                    rule => return Err(unexpected("function category", rule)),
+                });
+            }
+            Rule::routine_executable => {
+                executable_by = Some(match part.into_inner().nth(2) {
+                    None => RoutineExecutableBy::CurrentUser,
+                    Some(user) if user.as_rule() == Rule::routine_current_user => {
+                        RoutineExecutableBy::CurrentUser
+                    }
+                    Some(user) => RoutineExecutableBy::User(ident_name(user)),
+                });
+            }
+            Rule::kw_servers => kind = Some(AdminCommandKind::Servers),
+            Rule::show_yield_body => {
+                let body = first_inner(part, "SHOW YIELD")?;
+                if body.as_rule() == Rule::wildcard_argument {
+                    yield_all = true;
+                } else {
+                    let items = first_inner(body, "SHOW YIELD")?;
+                    if items.as_rule() == Rule::yield_items {
+                        yields = items
+                            .into_inner()
+                            .map(walk_yield_item)
+                            .collect::<Result<_, _>>()?;
+                    }
+                }
+            }
+            Rule::show_yield_page => {
+                let mut page = ShowYieldPage::default();
+                for modifier in part.into_inner() {
+                    match modifier.as_rule() {
+                        Rule::order_by_clause => page.order_by = walk_order_by(modifier)?,
+                        Rule::show_skip_clause => page.skip = Some(walk_clause_expr(modifier)?),
+                        Rule::limit_clause => page.limit = Some(walk_clause_expr(modifier)?),
+                        rule => return Err(unexpected("SHOW YIELD pagination", rule)),
+                    }
+                }
+                yield_page = Some(Box::new(page));
+            }
+            Rule::expr => predicate = Some(walk_expr(part)?),
+            Rule::return_items => projection = Some(walk_return_items(part)?),
+            Rule::order_by_clause => order_by = walk_order_by(part)?,
+            Rule::show_skip_clause => skip = Some(walk_clause_expr(part)?),
+            Rule::limit_clause => limit = Some(walk_clause_expr(part)?),
+            _ => {}
+        }
+    }
+    if terminate {
+        return Ok(if transaction_targets.is_empty() {
+            AdminCommand::TerminateTransactions
+        } else {
+            AdminCommand::TerminateTransactionsById {
+                targets: transaction_targets,
+            }
+        });
+    }
+    if let Some(action) = permission_action {
+        if permission_names.len() != 2 {
+            return Err(ParseError::Unexpected(
+                "permission command: expected privilege and role".into(),
+            ));
+        }
+        return Ok(AdminCommand::Permission {
+            action,
+            privilege: permission_names[0].clone(),
+            role: permission_names[1].clone(),
+        });
+    }
+    if create_user {
+        return Ok(AdminCommand::CreateUser(command_name.ok_or_else(|| {
+            ParseError::Unexpected("CREATE USER: missing name".into())
+        })?));
+    }
+    if drop_user {
+        return Ok(AdminCommand::DropUser(command_name.ok_or_else(|| {
+            ParseError::Unexpected("DROP USER: missing name".into())
+        })?));
+    }
+    if create_role {
+        return Ok(AdminCommand::CreateRole(command_name.ok_or_else(|| {
+            ParseError::Unexpected("CREATE ROLE: missing name".into())
+        })?));
+    }
+    if drop_role {
+        return Ok(AdminCommand::DropRole(command_name.ok_or_else(|| {
+            ParseError::Unexpected("DROP ROLE: missing name".into())
+        })?));
+    }
+    let kind = kind.ok_or_else(|| ParseError::Unexpected("SHOW: missing target".into()))?;
+    if database_target.is_some()
+        || alias_target.is_some()
+        || yield_all
+        || !transaction_targets.is_empty()
+        || !setting_targets.is_empty()
+        || function_category.is_some()
+        || index_type.is_some()
+        || constraint_filter.is_some()
+        || role_options.is_some()
+        || privilege_options.is_some()
+        || executable_by.is_some()
+        || !yields.is_empty()
+        || yield_page.is_some()
+        || predicate.is_some()
+        || projection.is_some()
+        || !order_by.is_empty()
+        || skip.is_some()
+        || limit.is_some()
+    {
+        crate::sema::check_show_yields(
+            kind,
+            database_target.as_ref(),
+            role_options,
+            privilege_options.as_ref(),
+            yield_all,
+            &yields,
+        )
+        .map_err(|issue| ParseError::Unexpected(issue.message))?;
+        let visible_columns = crate::sema::show_result_columns(
+            kind,
+            database_target.as_ref(),
+            role_options,
+            privilege_options.as_ref(),
+            yield_all,
+            &yields,
+        );
+        let mut yield_columns = visible_columns.clone();
+        yield_columns.extend(yields.iter().map(|item| item.field.clone()));
+        if let Some(projection) = &projection {
+            if projection.items.iter().any(|item| {
+                let mut names = Vec::new();
+                collect_expr_variables(&item.expr, &mut names);
+                names.iter().any(|name| !visible_columns.contains(name))
+            }) {
+                return Err(ParseError::Unexpected(
+                    "SHOW RETURN: unknown result column".into(),
+                ));
+            }
+        }
+        if let Some(predicate) = &predicate {
+            let mut names = Vec::new();
+            collect_expr_variables(predicate, &mut names);
+            if names.iter().any(|name| !yield_columns.contains(name)) {
+                return Err(ParseError::Unexpected(
+                    "SHOW WHERE: unknown result column".into(),
+                ));
+            }
+        }
+        let schema = crate::sema::PermissiveSchema;
+        let mut issues = Vec::new();
+        if let Some(page) = &yield_page {
+            crate::sema::check_show_order_by(
+                None,
+                false,
+                &page.order_by,
+                &yield_columns,
+                &schema,
+                &mut issues,
+            );
+        }
+        if !order_by.is_empty() {
+            let aggregates = crate::sema::check_show_projection(
+                projection.as_ref(),
+                &visible_columns,
+                &schema,
+                &mut Vec::new(),
+            );
+            crate::sema::check_show_order_by(
+                projection.as_ref(),
+                aggregates,
+                &order_by,
+                if projection.is_some() {
+                    &visible_columns
+                } else {
+                    &yield_columns
+                },
+                &schema,
+                &mut issues,
+            );
+        }
+        for issue in issues {
+            match issue.code {
+                "unbound-variable" => {
+                    return Err(ParseError::Unexpected(
+                        "SHOW ORDER BY: unknown result column".into(),
+                    ))
+                }
+                "INVALID_SHOW_ORDER_AGGREGATION" => {
+                    return Err(ParseError::Unexpected(issue.message));
+                }
+                _ => {}
+            }
+        }
+        return Ok(AdminCommand::ShowWithYield {
+            kind,
+            database_target,
+            alias_target,
+            transaction_targets,
+            setting_targets,
+            function_category,
+            index_type,
+            constraint_filter,
+            role_options,
+            privilege_options,
+            executable_by,
+            yield_all,
+            yields,
+            yield_page,
+            predicate,
+            projection,
+            order_by,
+            skip,
+            limit,
+        });
+    }
+    Ok(match kind {
+        AdminCommandKind::Databases => AdminCommand::ShowDatabases,
+        AdminCommandKind::Transactions => AdminCommand::ShowTransactions,
+        AdminCommandKind::Indexes => AdminCommand::ShowIndexes,
+        AdminCommandKind::Constraints => AdminCommand::ShowConstraints,
+        AdminCommandKind::Users => AdminCommand::ShowUsers,
+        AdminCommandKind::UsersWithAuth => AdminCommand::ShowUsersWithAuth,
+        AdminCommandKind::CurrentUser => AdminCommand::ShowCurrentUser,
+        AdminCommandKind::Roles => AdminCommand::ShowRoles,
+        AdminCommandKind::Aliases => AdminCommand::ShowAliases,
+        AdminCommandKind::Settings => AdminCommand::ShowSettings,
+        AdminCommandKind::Privileges => AdminCommand::ShowPrivileges,
+        AdminCommandKind::SupportedPrivileges => AdminCommand::ShowSupportedPrivileges,
+        AdminCommandKind::Procedures => AdminCommand::ShowProcedures,
+        AdminCommandKind::Functions => AdminCommand::ShowFunctions,
+        AdminCommandKind::Servers => AdminCommand::ShowServers,
+    })
+}
+
+fn walk_show_constraint_filter(pair: Pair<Rule>) -> Result<ShowConstraintFilter, ParseError> {
+    let mut parts = pair.into_inner();
+    let first = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing constraint filter".into()))?;
+    let entity = match first.as_rule() {
+        Rule::kw_all => return Ok(ShowConstraintFilter::All),
+        Rule::kw_node => Some(ConstraintEntity::Node),
+        Rule::kw_relationship | Rule::kw_rel => Some(ConstraintEntity::Relationship),
+        _ => None,
+    };
+    let last = parts.last().unwrap_or(first);
+    let constraint_type = match last.as_rule() {
+        Rule::kw_unique | Rule::kw_uniqueness => ShowConstraintType::Uniqueness,
+        Rule::kw_key => ShowConstraintType::Key,
+        Rule::kw_exist | Rule::kw_existence => ShowConstraintType::PropertyExistence,
+        Rule::kw_type => ShowConstraintType::PropertyType,
+        rule => return Err(unexpected("constraint type", rule)),
+    };
+    Ok(ShowConstraintFilter::ByType {
+        constraint_type,
+        entity,
+    })
+}
+
+fn walk_show_database_target(pair: Pair<Rule>) -> Result<Option<ShowDatabaseTarget>, ParseError> {
+    let mut parts = pair.into_inner();
+    let first = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing SHOW DATABASE target".into()))?;
+    match first.as_rule() {
+        Rule::kw_default => Ok(Some(ShowDatabaseTarget::Default)),
+        Rule::kw_home => Ok(Some(ShowDatabaseTarget::Home)),
+        Rule::kw_database | Rule::kw_databases => {
+            let Some(name) = parts.next() else {
+                return Ok(None);
+            };
+            let mut components = name.into_inner().peekable();
+            if let Some(parameter) =
+                components.next_if(|part| part.as_rule() == Rule::database_parameter)
+            {
+                return Ok(Some(ShowDatabaseTarget::Parameter(ident_name(
+                    first_inner(parameter, "database parameter")?,
+                ))));
+            }
+            Ok(Some(ShowDatabaseTarget::Name(
+                components.map(ident_name).collect(),
+            )))
+        }
+        rule => Err(unexpected("SHOW DATABASE target", rule)),
+    }
+}
+
+fn walk_alias_command(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
+    let rule = pair.as_rule();
+    let mut parts = pair.into_inner().skip(1).peekable();
+    let or_replace = parts
+        .next_if(|part| part.as_rule() == Rule::database_or_replace)
+        .is_some();
+    parts.next(); // ALIAS
+    let name = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing alias name".into()))?;
+    if name.as_rule() == Rule::ident {
+        let name = ident_name(name);
+        return Ok(match rule {
+            Rule::create_alias_command => AdminCommand::CreateAlias(name),
+            Rule::alter_alias_command => AdminCommand::AlterAlias(name),
+            Rule::drop_alias_command => AdminCommand::DropAlias(name),
+            rule => return Err(unexpected("alias command", rule)),
+        });
+    }
+    let name = walk_database_target(name)?;
+    let operation = match rule {
+        Rule::create_alias_command => {
+            let if_not_exists = parts
+                .next_if(|part| part.as_rule() == Rule::database_if_not_exists)
+                .is_some();
+            if if_not_exists && or_replace {
+                return Err(ParseError::Unexpected(
+                    "CREATE ALIAS cannot combine OR REPLACE and IF NOT EXISTS".into(),
+                ));
+            }
+            let target = parts
+                .nth(2)
+                .ok_or_else(|| ParseError::Unexpected("missing alias target".into()))?;
+            LocalAliasOperation::Create {
+                target: walk_database_target(target)?,
+                if_not_exists,
+                or_replace,
+                properties: parts.next().map(walk_admin_map).transpose()?,
+            }
+        }
+        Rule::alter_alias_command => {
+            let if_exists = parts
+                .next_if(|part| part.as_rule() == Rule::database_if_exists)
+                .is_some();
+            let mut target = None;
+            let mut properties = None;
+            for part in parts.skip(2) {
+                match part.as_rule() {
+                    Rule::alias_target if target.is_none() => {
+                        let value = part
+                            .into_inner()
+                            .nth(1)
+                            .ok_or_else(|| ParseError::Unexpected("missing alias target".into()))?;
+                        target = Some(walk_database_target(value)?);
+                    }
+                    Rule::alias_properties if properties.is_none() => {
+                        properties = Some(walk_admin_map(part)?)
+                    }
+                    Rule::alias_target => {
+                        return Err(ParseError::Unexpected(
+                            "duplicate alias TARGET clause".into(),
+                        ))
+                    }
+                    Rule::alias_properties => {
+                        return Err(ParseError::Unexpected(
+                            "duplicate alias PROPERTIES clause".into(),
+                        ))
+                    }
+                    rule => return Err(unexpected("ALTER ALIAS option", rule)),
+                }
+            }
+            LocalAliasOperation::Alter {
+                if_exists,
+                target,
+                properties,
+            }
+        }
+        Rule::drop_alias_command => LocalAliasOperation::Drop {
+            if_exists: parts
+                .next_if(|part| part.as_rule() == Rule::database_if_exists)
+                .is_some(),
+        },
+        rule => return Err(unexpected("alias command", rule)),
+    };
+    Ok(AdminCommand::LocalAlias {
+        name,
+        operation: Box::new(operation),
+    })
+}
+
+fn walk_admin_map(pair: Pair<Rule>) -> Result<Expr, ParseError> {
+    let value = pair
+        .into_inner()
+        .nth(1)
+        .ok_or_else(|| ParseError::Unexpected("missing administration map".into()))?;
+    if value.as_rule() == Rule::database_parameter {
+        Ok(Expr::Param(ident_name(first_inner(
+            value,
+            "administration map parameter",
+        )?)))
+    } else {
+        walk_expr(value)
+    }
+}
+
+fn walk_database_lifecycle(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
+    let mut parts = pair.into_inner();
+    let command = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing database lifecycle operation".into()))?;
+    let rule = command.as_rule();
+    let mut operands = command.into_inner().skip(1).peekable();
+    let or_replace = operands
+        .next_if(|part| part.as_rule() == Rule::database_or_replace)
+        .is_some();
+    let composite = operands
+        .next_if(|part| part.as_rule() == Rule::kw_composite)
+        .is_some();
+    operands.next(); // DATABASE
+    let target = operands
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing database name".into()))?;
+    let target = walk_database_target(target)?;
+    let operation = match rule {
+        Rule::create_database => walk_database_create_options(composite, or_replace, operands)?,
+        Rule::drop_database => {
+            let mut if_exists = false;
+            let mut aliases = None;
+            let mut data = None;
+            for operand in operands {
+                match operand.as_rule() {
+                    Rule::kw_if => if_exists = true,
+                    Rule::kw_restrict => aliases = Some(DatabaseDropAliases::Restrict),
+                    Rule::kw_cascade => aliases = Some(DatabaseDropAliases::Cascade),
+                    Rule::kw_dump => data = Some(DatabaseDropData::Dump),
+                    Rule::kw_destroy => data = Some(DatabaseDropData::Destroy),
+                    Rule::kw_exists | Rule::kw_alias | Rule::kw_aliases | Rule::kw_data => {}
+                    rule => return Err(unexpected("DROP DATABASE option", rule)),
+                }
+            }
+            if composite || aliases.is_some() || data.is_some() {
+                DatabaseOperation::DropWithOptions {
+                    if_exists,
+                    composite,
+                    aliases,
+                    data,
+                }
+            } else {
+                DatabaseOperation::Drop { if_exists }
+            }
+        }
+        Rule::start_database => DatabaseOperation::Start,
+        Rule::stop_database => DatabaseOperation::Stop,
+        rule => return Err(unexpected("database lifecycle command", rule)),
+    };
+    let wait = parts.next().map(walk_database_wait).transpose()?;
+    if let (DatabaseTarget::Name(name), None) = (&target, wait) {
+        let simple_command = match operation {
+            DatabaseOperation::Create { if_not_exists } => Some(AdminCommand::CreateDatabase {
+                name: name.clone(),
+                if_not_exists,
+            }),
+            DatabaseOperation::Drop { if_exists } => Some(AdminCommand::DropDatabase {
+                name: name.clone(),
+                if_exists,
+            }),
+            DatabaseOperation::Start => Some(AdminCommand::StartDatabase(name.clone())),
+            DatabaseOperation::Stop => Some(AdminCommand::StopDatabase(name.clone())),
+            DatabaseOperation::DropWithOptions { .. }
+            | DatabaseOperation::CreateWithOptions(_)
+            | DatabaseOperation::Alter { .. } => None,
+        };
+        if let Some(command) = simple_command {
+            return Ok(command);
+        }
+    }
+    Ok(AdminCommand::DatabaseLifecycle {
+        operation,
+        target,
+        wait,
+    })
+}
+
+fn walk_database_target(target: Pair<Rule>) -> Result<DatabaseTarget, ParseError> {
+    match target.as_rule() {
+        Rule::ident => Ok(DatabaseTarget::Name(ident_name(target))),
+        Rule::alias_database_name => {
+            let mut components = target.into_inner().peekable();
+            let first = walk_database_target(
+                components
+                    .next()
+                    .ok_or_else(|| ParseError::Unexpected("missing database name".into()))?,
+            )?;
+            if let DatabaseTarget::Name(name) = first {
+                if components.peek().is_some() {
+                    return Ok(DatabaseTarget::Qualified(
+                        std::iter::once(name)
+                            .chain(components.map(ident_name))
+                            .collect(),
+                    ));
+                }
+                return Ok(DatabaseTarget::Name(name));
+            }
+            Ok(first)
+        }
+        Rule::database_parameter => Ok(DatabaseTarget::Parameter(ident_name(first_inner(
+            target,
+            "database parameter",
+        )?))),
+        rule => Err(unexpected("database name", rule)),
+    }
+}
+
+fn walk_database_language(pair: Pair<Rule>) -> Result<DatabaseCypherVersion, ParseError> {
+    match pair.into_inner().last().map(|token| token.as_str()) {
+        Some("5") => Ok(DatabaseCypherVersion::V5),
+        Some("25") => Ok(DatabaseCypherVersion::V25),
+        _ => Err(ParseError::Unexpected("invalid database language".into())),
+    }
+}
+
+fn walk_alter_database(pair: Pair<Rule>) -> Result<AdminCommand, ParseError> {
+    let mut parts = pair.into_inner().skip(2).peekable();
+    let target = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("missing database name".into()))?;
+    let target = walk_database_target(target)?;
+    if parts.peek().is_none() {
+        if let DatabaseTarget::Name(name) = target {
+            return Ok(AdminCommand::AlterDatabase(name));
+        }
+        return Err(ParseError::Unexpected(
+            "missing ALTER DATABASE action".into(),
+        ));
+    }
+
+    let if_exists = parts
+        .next_if(|part| part.as_rule() == Rule::database_if_exists)
+        .is_some();
+    let mut wait = None;
+    let mut settings = DatabaseAlterSettings::default();
+    let mut removals = Vec::new();
+    let mut option_names = std::collections::HashSet::new();
+    for part in parts {
+        let duplicate =
+            |clause| ParseError::Unexpected(format!("duplicate ALTER DATABASE {clause} clause"));
+        match part.as_rule() {
+            Rule::kw_set => {}
+            Rule::database_access => {
+                let access = match part.into_inner().last().map(|token| token.as_rule()) {
+                    Some(Rule::kw_only) => DatabaseAccess::ReadOnly,
+                    Some(Rule::kw_write) => DatabaseAccess::ReadWrite,
+                    _ => {
+                        return Err(ParseError::Unexpected(
+                            "missing database access mode".into(),
+                        ))
+                    }
+                };
+                if settings.access.replace(access).is_some() {
+                    return Err(duplicate("ACCESS"));
+                }
+            }
+            Rule::database_topology => {
+                if settings
+                    .topology
+                    .replace(walk_database_topology(part)?)
+                    .is_some()
+                {
+                    return Err(duplicate("TOPOLOGY"));
+                }
+            }
+            Rule::database_default_language => {
+                if settings
+                    .default_language
+                    .replace(walk_database_language(part)?)
+                    .is_some()
+                {
+                    return Err(duplicate("DEFAULT LANGUAGE"));
+                }
+            }
+            Rule::database_set_option => {
+                let mut operands = part.into_inner().skip(1);
+                let name = operands
+                    .next()
+                    .map(ident_name)
+                    .ok_or_else(|| ParseError::Unexpected("missing database option name".into()))?;
+                let value = operands.next().ok_or_else(|| {
+                    ParseError::Unexpected("missing database option value".into())
+                })?;
+                if !option_names.insert(name.clone()) {
+                    return Err(duplicate(&format!("SET OPTION {name}")));
+                }
+                settings.options.push((name, walk_expr(value)?));
+            }
+            Rule::database_alter_remove => {
+                let name =
+                    part.into_inner().last().map(ident_name).ok_or_else(|| {
+                        ParseError::Unexpected("missing database option name".into())
+                    })?;
+                if !option_names.insert(name.clone()) {
+                    return Err(duplicate(&format!("REMOVE OPTION {name}")));
+                }
+                removals.push(name);
+            }
+            Rule::database_wait => wait = Some(walk_database_wait(part)?),
+            rule => return Err(unexpected("ALTER DATABASE action", rule)),
+        }
+    }
+    let changes = if removals.is_empty() {
+        DatabaseAlterChanges::Set(Box::new(settings))
+    } else {
+        DatabaseAlterChanges::RemoveOptions(removals)
+    };
+    Ok(AdminCommand::DatabaseLifecycle {
+        operation: DatabaseOperation::Alter { if_exists, changes },
+        target,
+        wait,
+    })
+}
+
+fn walk_database_create_options<'a>(
+    composite: bool,
+    or_replace: bool,
+    operands: impl Iterator<Item = Pair<'a, Rule>>,
+) -> Result<DatabaseOperation, ParseError> {
+    let mut options = DatabaseCreateOptions {
+        composite,
+        or_replace,
+        ..Default::default()
+    };
+    for part in operands {
+        match part.as_rule() {
+            Rule::database_if_not_exists => options.if_not_exists = true,
+            Rule::database_default_language => {
+                options.default_language = Some(walk_database_language(part)?);
+            }
+            Rule::database_topology => options.topology = Some(walk_database_topology(part)?),
+            Rule::database_options => options.options = Some(walk_admin_map(part)?),
+            rule => return Err(unexpected("CREATE DATABASE option", rule)),
+        }
+    }
+    if or_replace && options.if_not_exists {
+        return Err(ParseError::Unexpected(
+            "CREATE DATABASE cannot combine OR REPLACE and IF NOT EXISTS".into(),
+        ));
+    }
+    if composite
+        || or_replace
+        || options.default_language.is_some()
+        || options.topology.is_some()
+        || options.options.is_some()
+    {
+        Ok(DatabaseOperation::CreateWithOptions(Box::new(options)))
+    } else {
+        Ok(DatabaseOperation::Create {
+            if_not_exists: options.if_not_exists,
+        })
+    }
+}
+
+fn walk_database_topology(pair: Pair<Rule>) -> Result<DatabaseTopology, ParseError> {
+    let mut topology = DatabaseTopology::default();
+    for replica in pair
+        .into_inner()
+        .filter(|part| part.as_rule() == Rule::database_replica)
+    {
+        let mut parts = replica.into_inner();
+        let count = parts
+            .next()
+            .ok_or_else(|| ParseError::Unexpected("missing replica count".into()))?;
+        let count = if count.as_rule() == Rule::database_parameter {
+            DatabaseReplicaCount::Parameter(ident_name(first_inner(
+                count,
+                "replica count parameter",
+            )?))
+        } else {
+            let raw = count.as_str();
+            let value = raw
+                .parse::<i32>()
+                .map_err(|_| ParseError::InvalidInt(raw.into()))?;
+            DatabaseReplicaCount::Literal(value as u32)
+        };
+        let (slot, role) = match parts.next().map(|part| part.as_rule()) {
+            Some(Rule::kw_primaries) => (&mut topology.primaries, "PRIMARY"),
+            Some(Rule::kw_secondaries) => (&mut topology.secondaries, "SECONDARY"),
+            _ => return Err(ParseError::Unexpected("missing replica role".into())),
+        };
+        if slot.is_some() {
+            return Err(ParseError::Unexpected(format!(
+                "duplicate TOPOLOGY {role} clause"
+            )));
+        }
+        if role == "PRIMARY" && count == DatabaseReplicaCount::Literal(0) {
+            return Err(ParseError::Unexpected(
+                "TOPOLOGY PRIMARY count must be positive".into(),
+            ));
+        }
+        *slot = Some(count);
+    }
+    Ok(topology)
+}
+
+fn walk_database_wait(pair: Pair<Rule>) -> Result<DatabaseWait, ParseError> {
+    let mut parts = pair.into_inner();
+    match parts.next().map(|part| part.as_rule()) {
+        Some(Rule::kw_nowait) => Ok(DatabaseWait::NoWait),
+        Some(Rule::kw_wait) => {
+            let seconds = parts
+                .next()
+                .map(|part| {
+                    part.as_str()
+                        .parse()
+                        .map_err(|_| ParseError::InvalidInt(part.as_str().into()))
+                })
+                .transpose()?;
+            Ok(DatabaseWait::Wait { seconds })
+        }
+        _ => Err(ParseError::Unexpected("missing database wait mode".into())),
+    }
+}
+
+fn collect_expr_variables(expr: &Expr, names: &mut Vec<String>) {
+    match expr {
+        Expr::Variable(name) => names.push(name.clone()),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_variables(lhs, names);
+            collect_expr_variables(rhs, names);
+        }
+        Expr::Unary { operand, .. } => collect_expr_variables(operand, names),
+        Expr::Property { base, .. } => collect_expr_variables(base, names),
+        _ => {}
+    }
 }
 
 fn walk_cypher_option(pair: Pair<Rule>) -> Result<QueryOption, ParseError> {
@@ -86,7 +1107,26 @@ fn walk_cypher_option(pair: Pair<Rule>) -> Result<QueryOption, ParseError> {
             _ => {}
         }
     }
+    if let Some(version) = &version {
+        if !matches!(cypher_major_version(version), Some(3 | 4 | 5 | 25)) {
+            return Err(ParseError::Unexpected(format!(
+                "unsupported CYPHER version `{version}`"
+            )));
+        }
+    }
+    let mut setting_keys = std::collections::HashSet::new();
+    for (key, _) in &settings {
+        if !setting_keys.insert(key.to_ascii_lowercase()) {
+            return Err(ParseError::Unexpected(format!(
+                "duplicate CYPHER setting `{key}`"
+            )));
+        }
+    }
     Ok(QueryOption::Cypher { version, settings })
+}
+
+fn cypher_major_version(version: &str) -> Option<u32> {
+    version.split('.').next().and_then(|part| part.parse().ok())
 }
 
 fn walk_query_option(pair: Pair<Rule>) -> Result<QueryOption, ParseError> {
@@ -114,6 +1154,158 @@ fn walk_index_command(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError> {
         Rule::create_index_command => Ok(SchemaCommand::CreateIndex { label, properties }),
         Rule::drop_index_command => Ok(SchemaCommand::DropIndex { label, properties }),
         other => Err(unexpected("index command", other)),
+    }
+}
+
+fn walk_named_index_command(pair: Pair<Rule>) -> Result<SchemaCommand, ParseError> {
+    let rule = pair.as_rule();
+    let mut if_modifier = false;
+    let mut index_kind = NamedIndexKind::Unspecified;
+    let mut mode = NamedConstraintMode::Unique;
+    let mut names = Vec::new();
+    let mut dimensions = None;
+    let mut similarity_function = None;
+    let mut options = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::ident => names.push(ident_name(part)),
+            Rule::kw_if => if_modifier = true,
+            Rule::kw_key => mode = NamedConstraintMode::NodeKey,
+            Rule::kw_null => mode = NamedConstraintMode::NotNull,
+            Rule::kw_vector => index_kind = NamedIndexKind::Vector,
+            Rule::kw_text => index_kind = NamedIndexKind::Text,
+            Rule::kw_point => index_kind = NamedIndexKind::Point,
+            Rule::kw_range => index_kind = NamedIndexKind::Range,
+            Rule::kw_fulltext => index_kind = NamedIndexKind::Fulltext,
+            Rule::index_options => {
+                let value = part
+                    .into_inner()
+                    .nth(1)
+                    .ok_or_else(|| ParseError::Unexpected("index OPTIONS: missing value".into()))?;
+                options = Some(walk_expr(value)?);
+            }
+            Rule::legacy_vector_options => {
+                for option in part.into_inner() {
+                    match option.as_rule() {
+                        Rule::integer => {
+                            dimensions = Some(parse_unsigned_integer(option.as_str())?)
+                        }
+                        Rule::ident => similarity_function = Some(ident_name(option)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let property = |reference: &[String]| {
+        let names_variable = &names[1];
+        if &reference[0] != names_variable {
+            return Err(ParseError::Unexpected(format!(
+                "index property variable `{}` must match `{names_variable}`",
+                reference[0]
+            )));
+        }
+        Ok(reference[1].clone())
+    };
+    let properties = || {
+        names[3..]
+            .chunks_exact(2)
+            .map(property)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    match rule {
+        Rule::create_vector_index_command if names.len() == 5 => {
+            Ok(SchemaCommand::CreateVectorIndex {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                label: names[2].clone(),
+                property: property(&names[3..])?,
+                dimensions,
+                similarity_function,
+                if_not_exists: if_modifier,
+                options,
+            })
+        }
+        Rule::create_text_index_command if names.len() == 5 => Ok(SchemaCommand::CreateTextIndex {
+            name: names[0].clone(),
+            variable: names[1].clone(),
+            label: names[2].clone(),
+            property: property(&names[3..])?,
+            if_not_exists: if_modifier,
+            options,
+        }),
+        Rule::create_point_index_command if names.len() == 5 => {
+            Ok(SchemaCommand::CreatePointIndex {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                label: names[2].clone(),
+                property: property(&names[3..])?,
+                if_not_exists: if_modifier,
+                options,
+            })
+        }
+        Rule::create_range_index_command if names.len() >= 5 => {
+            Ok(SchemaCommand::CreateRangeIndex {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                label: names[2].clone(),
+                properties: properties()?,
+                if_not_exists: if_modifier,
+                options,
+            })
+        }
+        Rule::create_fulltext_index_command if names.len() >= 5 => {
+            Ok(SchemaCommand::CreateFulltextIndex {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                relationship_type: names[2].clone(),
+                properties: properties()?,
+                if_not_exists: if_modifier,
+                options,
+            })
+        }
+        Rule::create_named_constraint_command if names.len() == 5 => {
+            Ok(SchemaCommand::CreateNamedNodeConstraint {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                label: names[2].clone(),
+                property: names[4].clone(),
+                mode,
+            })
+        }
+        Rule::create_named_rel_constraint_command if names.len() == 5 => {
+            Ok(SchemaCommand::CreateNamedRelationshipConstraint {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                relationship_type: names[2].clone(),
+                property: names[4].clone(),
+            })
+        }
+        Rule::drop_named_constraint_command if names.len() == 1 => {
+            Ok(SchemaCommand::DropNamedConstraint {
+                name: names[0].clone(),
+                if_exists: if_modifier,
+            })
+        }
+        Rule::create_named_index_command if names.len() >= 5 && names.len() % 2 == 1 => {
+            Ok(SchemaCommand::CreateNamedIndex {
+                name: names[0].clone(),
+                variable: names[1].clone(),
+                label: names[2].clone(),
+                properties: properties()?,
+                if_not_exists: if_modifier,
+                options,
+            })
+        }
+        Rule::drop_named_index_command if names.len() == 1 => Ok(SchemaCommand::DropNamedIndex {
+            name: names[0].clone(),
+            if_exists: if_modifier,
+            kind: index_kind,
+        }),
+        _ => Err(ParseError::Unexpected(
+            "named index: malformed command".into(),
+        )),
     }
 }
 
@@ -216,6 +1408,8 @@ fn walk_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
     match pair.as_rule() {
         Rule::match_clause => Ok(Clause::Match(walk_match(pair)?)),
         Rule::create_clause => Ok(Clause::Create(walk_create(pair)?)),
+        Rule::insert_clause => Ok(Clause::Insert(walk_create_like(pair)?)),
+        Rule::replace_clause => Ok(Clause::Replace(walk_create_like(pair)?)),
         Rule::merge_clause => Ok(Clause::Merge(walk_merge(pair)?)),
         Rule::set_clause => Ok(Clause::Set(walk_set(pair)?)),
         Rule::remove_clause => Ok(Clause::Remove(walk_remove(pair)?)),
@@ -224,8 +1418,39 @@ fn walk_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
         Rule::foreach_clause => Ok(Clause::Foreach(walk_foreach(pair)?)),
         Rule::start_clause => Ok(Clause::Start(walk_start(pair)?)),
         Rule::load_csv_clause => Ok(Clause::LoadCsv(walk_load_csv(pair)?)),
-        Rule::call_clause => Ok(Clause::Call(walk_call(pair)?)),
+        Rule::call_clause => {
+            let inner = pair
+                .into_inner()
+                .next()
+                .ok_or_else(|| ParseError::Unexpected("CALL: missing body".into()))?;
+            match inner.as_rule() {
+                Rule::optional_call_subquery => {
+                    let clauses =
+                        walk_call_body(inner.into_inner().filter(|p| {
+                            !matches!(p.as_rule(), Rule::kw_optional | Rule::kw_call)
+                        }))?;
+                    Ok(Clause::OptionalSubquery(clauses))
+                }
+                Rule::optional_call => Ok(Clause::Call(walk_call(inner)?)),
+                Rule::call_subquery => walk_subquery(inner),
+                Rule::call_procedure => Ok(Clause::Call(walk_call(inner)?)),
+                other => Err(unexpected("CALL", other)),
+            }
+        }
         Rule::where_clause => Ok(Clause::Where(walk_clause_expr(pair)?)),
+        Rule::let_clause => Ok(Clause::Let(walk_let(pair)?)),
+        Rule::use_clause => Ok(Clause::Use(walk_use(pair)?)),
+        Rule::when_clause => Ok(Clause::When(walk_when(pair)?)),
+        Rule::finish_clause => Ok(Clause::Finish),
+        Rule::next_clause => Ok(Clause::Next),
+        Rule::query_block => {
+            let clauses = pair
+                .into_inner()
+                .map(walk_clause)
+                .collect::<Result<Vec<_>, _>>()?;
+            validate_clause_placement(&clauses)?;
+            Ok(Clause::QueryBlock(clauses))
+        }
         Rule::with_clause => Ok(Clause::With(walk_return(pair)?)),
         Rule::return_clause => Ok(Clause::Return(walk_return(pair)?)),
         Rule::order_by_clause => Ok(Clause::OrderBy(walk_order_by(pair)?)),
@@ -236,6 +1461,107 @@ fn walk_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
         })),
         r => Err(unexpected("clause", r)),
     }
+}
+
+fn walk_let(pair: Pair<Rule>) -> Result<Vec<ReturnItem>, ParseError> {
+    pair.into_inner()
+        .filter(|inner| inner.as_rule() == Rule::let_item)
+        .map(|item| {
+            let mut inner = item.into_inner();
+            let expr = inner
+                .next()
+                .ok_or_else(|| ParseError::Unexpected("LET: missing expression".into()))
+                .and_then(walk_expr)?;
+            let alias = inner
+                .find(|part| part.as_rule() == Rule::ident)
+                .map(ident_name)
+                .ok_or_else(|| ParseError::Unexpected("LET: missing variable name".into()))?;
+            Ok(ReturnItem {
+                expr,
+                alias: Some(alias),
+            })
+        })
+        .collect()
+}
+
+fn walk_use(pair: Pair<Rule>) -> Result<Expr, ParseError> {
+    let expr = pair
+        .into_inner()
+        .find(|inner| inner.as_rule() == Rule::expr)
+        .ok_or_else(|| ParseError::Unexpected("USE: missing graph expression".into()))?;
+    walk_expr(expr)
+}
+
+fn walk_create_like(pair: Pair<Rule>) -> Result<CreateClause, ParseError> {
+    let pattern_list = pair
+        .into_inner()
+        .find(|inner| {
+            matches!(
+                inner.as_rule(),
+                Rule::pattern_list | Rule::insert_pattern_list
+            )
+        })
+        .ok_or_else(|| ParseError::Unexpected("update: missing pattern".into()))?;
+    let patterns = pattern_list
+        .into_inner()
+        .map(|inner| match inner.as_rule() {
+            Rule::pattern => walk_pattern(inner),
+            Rule::insert_pattern => walk_insert_pattern(inner),
+            rule => Err(unexpected("update pattern", rule)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CreateClause {
+        unique: false,
+        patterns,
+    })
+}
+
+fn walk_when(pair: Pair<Rule>) -> Result<WhenClause, ParseError> {
+    let mut branches = Vec::new();
+    let mut else_branch = None;
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::when_branch => {
+                let mut predicate = None;
+                let mut clauses = Vec::new();
+                for part in inner.into_inner() {
+                    match part.as_rule() {
+                        Rule::expr => predicate = Some(walk_expr(part)?),
+                        Rule::when_body => clauses = walk_when_body(part)?,
+                        _ => {}
+                    }
+                }
+                branches.push(WhenBranch {
+                    predicate: predicate
+                        .ok_or_else(|| ParseError::Unexpected("WHEN: missing predicate".into()))?,
+                    clauses,
+                });
+            }
+            Rule::when_body => else_branch = Some(walk_when_body(inner)?),
+            _ => {}
+        }
+    }
+    if branches.is_empty() {
+        return Err(ParseError::Unexpected("WHEN: missing branch".into()));
+    }
+    Ok(WhenClause {
+        branches,
+        else_branch,
+    })
+}
+
+fn walk_when_body(pair: Pair<Rule>) -> Result<Vec<Clause>, ParseError> {
+    let mut clauses = Vec::new();
+    for part in pair.into_inner() {
+        if part.as_rule() == Rule::when_block {
+            for clause in part.into_inner() {
+                clauses.push(walk_clause(clause)?);
+            }
+        } else {
+            clauses.push(walk_clause(first_inner(part, "WHEN body")?)?);
+        }
+    }
+    Ok(clauses)
 }
 
 fn walk_start(pair: Pair<Rule>) -> Result<StartClause, ParseError> {
@@ -345,17 +1671,89 @@ impl ProjectionModifiers {
 }
 
 fn validate_clause_placement(clauses: &[Clause]) -> Result<(), ParseError> {
-    let mut branch_start = 0;
-    for (index, clause) in clauses.iter().enumerate() {
-        if matches!(clause, Clause::Union(_)) {
-            validate_branch_placement(&clauses[branch_start..index])?;
-            branch_start = index + 1;
+    if clauses
+        .windows(2)
+        .any(|pair| matches!(pair, [Clause::When(_), Clause::When(_)]))
+    {
+        return Err(placement_error(
+            "sequential conditional queries require NEXT",
+        ));
+    }
+    let sequential = clauses.iter().any(|clause| matches!(clause, Clause::Next));
+    let mut segments = clauses
+        .split(|clause| matches!(clause, Clause::Next))
+        .peekable();
+    while let Some(segment) = segments.next() {
+        if segment.is_empty() {
+            return Err(placement_error("NEXT requires a query on both sides"));
+        }
+        for branch in segment.split(|clause| matches!(clause, Clause::Union(_))) {
+            if branch.is_empty() {
+                return Err(placement_error("UNION requires a query on both sides"));
+            }
+            validate_segment_placement(branch)?;
+            if sequential
+                && !terminal_clause(branch).is_some_and(can_end_query)
+                && !(segments.peek().is_none() && matches!(branch, [Clause::Call(_)]))
+            {
+                return Err(placement_error(
+                    "NEXT segments must end in a result or a unit clause",
+                ));
+            }
+            if segments.peek().is_some() {
+                validate_next_projection(branch)?;
+            }
         }
     }
-    validate_branch_placement(&clauses[branch_start..])
+    Ok(())
 }
 
-fn validate_branch_placement(clauses: &[Clause]) -> Result<(), ParseError> {
+fn validate_next_projection(clauses: &[Clause]) -> Result<(), ParseError> {
+    for clause in clauses {
+        match clause {
+            Clause::Return(projection)
+                if projection.items.iter().any(|item| {
+                    item.alias.is_none() && !matches!(item.expr, Expr::Variable(_))
+                }) =>
+            {
+                return Err(placement_error("RETURN before NEXT requires named columns"))
+            }
+            Clause::QueryBlock(clauses) => {
+                for branch in final_query_branches(clauses) {
+                    validate_next_projection(branch)?;
+                }
+            }
+            Clause::When(when) => {
+                for branch in &when.branches {
+                    validate_next_projection(&branch.clauses)?;
+                }
+                if let Some(branch) = &when.else_branch {
+                    validate_next_projection(branch)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_placement(clauses: &[Clause]) -> Result<(), ParseError> {
+    if clauses.len() > 1
+        && clauses
+            .iter()
+            .any(|clause| matches!(clause, Clause::QueryBlock(_)))
+    {
+        return Err(placement_error(
+            "a braced query must form a complete branch",
+        ));
+    }
+    if clauses
+        .iter()
+        .enumerate()
+        .any(|(index, clause)| matches!(clause, Clause::Use(_)) && index != 0)
+    {
+        return Err(placement_error("USE must be the first clause"));
+    }
     if clauses
         .iter()
         .enumerate()
@@ -367,6 +1765,14 @@ fn validate_branch_placement(clauses: &[Clause]) -> Result<(), ParseError> {
     let mut projection = None::<ProjectionModifiers>;
 
     for clause in clauses {
+        if let Clause::When(when) = clause {
+            for branch in &when.branches {
+                validate_clause_placement(&branch.clauses)?;
+            }
+            if let Some(branch) = &when.else_branch {
+                validate_clause_placement(branch)?;
+            }
+        }
         match clause {
             Clause::Where(_) => {
                 if match_where_available {
@@ -418,7 +1824,6 @@ fn validate_branch_placement(clauses: &[Clause]) -> Result<(), ParseError> {
                 {
                     return Err(placement_error("RETURN must terminate a UNION branch"));
                 }
-
                 match_where_available = false;
                 projection = None;
                 match clause {
@@ -432,6 +1837,15 @@ fn validate_branch_placement(clauses: &[Clause]) -> Result<(), ParseError> {
                     _ => {}
                 }
             }
+        }
+    }
+
+    if let Some(index) = clauses
+        .iter()
+        .position(|clause| matches!(clause, Clause::Finish))
+    {
+        if index + 1 != clauses.len() {
+            return Err(placement_error("FINISH must be the final clause"));
         }
     }
 
@@ -668,6 +2082,13 @@ fn walk_foreach(pair: Pair<Rule>) -> Result<ForeachClause, ParseError> {
             | Rule::load_csv_clause
             | Rule::call_clause
             | Rule::where_clause
+            | Rule::let_clause
+            | Rule::use_clause
+            | Rule::when_clause
+            | Rule::finish_clause
+            | Rule::next_clause
+            | Rule::insert_clause
+            | Rule::replace_clause
             | Rule::with_clause
             | Rule::return_clause
             | Rule::order_by_clause
@@ -727,7 +2148,7 @@ fn walk_call(pair: Pair<Rule>) -> Result<CallClause, ParseError> {
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::kw_call | Rule::kw_yield | Rule::kw_where => {}
+            Rule::kw_call | Rule::kw_optional | Rule::kw_yield | Rule::kw_where => {}
             Rule::procedure_name => {
                 name = Some(
                     inner
@@ -766,6 +2187,160 @@ fn walk_call(pair: Pair<Rule>) -> Result<CallClause, ParseError> {
         yields,
         predicate,
     })
+}
+
+fn walk_call_body<'a>(
+    parts: impl Iterator<Item = Pair<'a, Rule>>,
+) -> Result<Vec<Clause>, ParseError> {
+    let mut parts = parts.peekable();
+    let scope = if parts
+        .peek()
+        .is_some_and(|part| part.as_rule() == Rule::call_scope)
+    {
+        let mut scope = parts.next().unwrap().into_inner().peekable();
+        Some(
+            if scope
+                .peek()
+                .is_some_and(|part| part.as_rule() == Rule::wildcard_argument)
+            {
+                SubqueryImports::All
+            } else {
+                let names: Vec<_> = scope.map(ident_name).collect();
+                let unique: std::collections::HashSet<_> = names.iter().collect();
+                if unique.len() != names.len() {
+                    return Err(placement_error("CALL scope contains duplicate variables"));
+                }
+                SubqueryImports::Named(names)
+            },
+        )
+    } else {
+        None
+    };
+    let mut clauses = parts.map(walk_clause).collect::<Result<Vec<_>, _>>()?;
+    validate_clause_placement(&clauses)?;
+    if let Some(imports) = scope {
+        clauses.insert(0, Clause::SubqueryScope(imports));
+    }
+    Ok(clauses)
+}
+
+fn walk_subquery(pair: Pair<Rule>) -> Result<Clause, ParseError> {
+    let mut transaction = None;
+    let clauses = walk_call_body(pair.into_inner().filter_map(|part| match part.as_rule() {
+        Rule::kw_call => None,
+        Rule::transaction_clause => {
+            transaction = Some(part);
+            None
+        }
+        _ => Some(part),
+    }))?;
+    let Some(transaction) = transaction else {
+        return Ok(Clause::Subquery(clauses));
+    };
+
+    let mut concurrent = false;
+    let mut concurrency = None;
+    let mut concurrency_parameter = None;
+    let mut batch_size = None;
+    let mut batch_size_parameter = None;
+    let mut on_error = None;
+    let mut status_variable = None;
+    let mut disjoint = None;
+    for part in transaction.into_inner() {
+        match part.as_rule() {
+            Rule::kw_in | Rule::kw_transactions => {}
+            Rule::transaction_concurrency | Rule::transaction_batch_size => {
+                let rule = part.as_rule();
+                let (literal, parameter) = match part
+                    .into_inner()
+                    .find(|value| matches!(value.as_rule(), Rule::integer | Rule::param))
+                {
+                    Some(value) if value.as_rule() == Rule::integer => {
+                        (Some(parse_unsigned_integer(value.as_str())?), None)
+                    }
+                    Some(value) => (None, Some(ident_name(first_inner(value, "parameter")?))),
+                    None => (None, None),
+                };
+                if rule == Rule::transaction_concurrency {
+                    concurrent = true;
+                    concurrency = literal;
+                    concurrency_parameter = parameter;
+                } else {
+                    batch_size = literal;
+                    batch_size_parameter = parameter;
+                }
+            }
+            Rule::transaction_status => {
+                status_variable = part
+                    .into_inner()
+                    .find(|value| value.as_rule() == Rule::ident)
+                    .map(ident_name);
+            }
+            Rule::transaction_error => {
+                let mode = part.into_inner().last().ok_or_else(|| {
+                    ParseError::Unexpected("ON ERROR: missing transaction error mode".into())
+                })?;
+                on_error = Some(if mode.as_rule() == Rule::transaction_retry {
+                    let mut seconds = None;
+                    let mut fallback = TransactionRetryFallback::Fail;
+                    for value in mode.into_inner() {
+                        match value.as_rule() {
+                            Rule::expr => seconds = Some(walk_expr(value)?),
+                            Rule::transaction_error_action => {
+                                fallback = walk_transaction_action(value)?
+                            }
+                            _ => {}
+                        }
+                    }
+                    TransactionErrorMode::Retry { seconds, fallback }
+                } else {
+                    match walk_transaction_action(mode)? {
+                        TransactionRetryFallback::Continue => TransactionErrorMode::Continue,
+                        TransactionRetryFallback::Break => TransactionErrorMode::Break,
+                        TransactionRetryFallback::Fail => TransactionErrorMode::Fail,
+                    }
+                });
+            }
+            Rule::transaction_disjoint => {
+                let policy = part
+                    .into_inner()
+                    .last()
+                    .ok_or_else(|| ParseError::Unexpected("DISJOINT BY: missing policy".into()))?;
+                disjoint = Some(match policy.as_rule() {
+                    Rule::kw_none => TransactionDisjoint::None,
+                    Rule::kw_auto => TransactionDisjoint::Auto,
+                    Rule::expression_list => TransactionDisjoint::Expressions(
+                        policy
+                            .into_inner()
+                            .map(walk_expr)
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    other => return Err(unexpected("DISJOINT BY", other)),
+                });
+            }
+            other => return Err(unexpected("IN TRANSACTIONS", other)),
+        }
+    }
+    Ok(Clause::SubqueryInTransactions {
+        clauses,
+        concurrent,
+        batch_size,
+        batch_size_parameter,
+        concurrency,
+        concurrency_parameter,
+        on_error,
+        status_variable,
+        disjoint,
+    })
+}
+
+fn walk_transaction_action(pair: Pair<Rule>) -> Result<TransactionRetryFallback, ParseError> {
+    match first_inner(pair, "transaction error action")?.as_rule() {
+        Rule::kw_continue => Ok(TransactionRetryFallback::Continue),
+        Rule::kw_break => Ok(TransactionRetryFallback::Break),
+        Rule::kw_fail => Ok(TransactionRetryFallback::Fail),
+        other => Err(unexpected("transaction error action", other)),
+    }
 }
 
 fn walk_yield_item(pair: Pair<Rule>) -> Result<YieldItem, ParseError> {
@@ -872,32 +2447,37 @@ fn walk_order_item(pair: Pair<Rule>) -> Result<OrderItem, ParseError> {
 }
 
 fn walk_return(pair: Pair<Rule>) -> Result<ReturnClause, ParseError> {
+    for inner in pair.into_inner() {
+        if inner.as_rule() == Rule::return_items {
+            return walk_return_items(inner);
+        }
+    }
+    Err(ParseError::Unexpected("RETURN: missing projection".into()))
+}
+
+fn walk_return_items(pair: Pair<Rule>) -> Result<ReturnClause, ParseError> {
     let mut items = Vec::new();
     let mut distinct = false;
     let mut include_existing = false;
-    for inner in pair.into_inner() {
-        if inner.as_rule() == Rule::return_items {
-            for ri in inner.into_inner() {
-                match ri.as_rule() {
-                    Rule::kw_distinct => distinct = true,
-                    Rule::return_all => {
-                        include_existing = true;
-                        items.extend(
-                            ri.into_inner()
-                                .map(walk_return_item)
-                                .collect::<Result<Vec<_>, _>>()?,
-                        );
-                    }
-                    Rule::return_item_list => {
-                        items.extend(
-                            ri.into_inner()
-                                .map(walk_return_item)
-                                .collect::<Result<Vec<_>, _>>()?,
-                        );
-                    }
-                    r => return Err(unexpected("return items", r)),
-                }
+    for ri in pair.into_inner() {
+        match ri.as_rule() {
+            Rule::kw_distinct => distinct = true,
+            Rule::return_all => {
+                include_existing = true;
+                items.extend(
+                    ri.into_inner()
+                        .map(walk_return_item)
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
             }
+            Rule::return_item_list => {
+                items.extend(
+                    ri.into_inner()
+                        .map(walk_return_item)
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            r => return Err(unexpected("return items", r)),
         }
     }
     Ok(ReturnClause {
@@ -927,6 +2507,37 @@ fn walk_return_item(pair: Pair<Rule>) -> Result<ReturnItem, ParseError> {
 }
 
 // --- patterns -------------------------------------------------------------
+
+fn walk_insert_pattern(pair: Pair<Rule>) -> Result<Pattern, ParseError> {
+    let mut parts = pair.into_inner();
+    let first = parts
+        .next()
+        .ok_or_else(|| ParseError::Unexpected("INSERT: missing path".into()))?;
+    let pattern = if let Some(path) = parts.next() {
+        let mut pattern = walk_pattern_path(path, None)?;
+        pattern.path_variable = Some(ident_name(first));
+        pattern
+    } else {
+        walk_pattern_path(first, None)?
+    };
+    for chain in &pattern.chain {
+        if chain.rel.direction == Direction::Undirected
+            || chain.rel.types.len() != 1
+            || chain.rel.range.is_some()
+        {
+            return Err(ParseError::Unexpected(
+                "INSERT requires a directed relationship with a single type and no length range"
+                    .into(),
+            ));
+        }
+        if chain.rel.property_map.is_some() {
+            return Err(ParseError::Unexpected(
+                "INSERT relationship properties require a map literal".into(),
+            ));
+        }
+    }
+    Ok(pattern)
+}
 
 fn walk_pattern(pair: Pair<Rule>) -> Result<Pattern, ParseError> {
     let inner = first_inner(pair, "pattern")?;
@@ -990,7 +2601,7 @@ fn walk_pattern_path(
     )?;
     let mut chain = Vec::new();
     for c in iter {
-        if c.as_rule() == Rule::rel_chain {
+        if matches!(c.as_rule(), Rule::rel_chain | Rule::insert_rel_chain) {
             let mut ci = c.into_inner();
             let rel = walk_rel(
                 ci.next()
@@ -1019,6 +2630,7 @@ fn walk_node(pair: Pair<Rule>) -> Result<NodePattern, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::ident => var = Some(ident_name(inner)),
+            Rule::insert_labels => labels.extend(inner.into_inner().map(ident_name)),
             Rule::labels => {
                 for l in inner.into_inner() {
                     if l.as_rule() == Rule::label {
@@ -1030,7 +2642,7 @@ fn walk_node(pair: Pair<Rule>) -> Result<NodePattern, ParseError> {
                     }
                 }
             }
-            Rule::pattern_properties => {
+            Rule::pattern_properties | Rule::insert_properties => {
                 let value = first_inner(inner, "node properties")?;
                 match value.as_rule() {
                     Rule::map_literal => properties = walk_map_entries(value)?,
@@ -1217,6 +2829,7 @@ fn walk_expr(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         Rule::reduce_expression => walk_reduce_expression(pair),
         Rule::collection_predicate => walk_collection_predicate(pair),
         Rule::function_call => walk_function_call(pair),
+        Rule::subquery_expression => walk_subquery_expression(pair),
         Rule::var_ref => {
             let inner = first_inner(pair, "var_ref")?;
             Ok(Expr::Variable(ident_name(inner)))
@@ -1541,6 +3154,25 @@ fn walk_function_call(pair: Pair<Rule>) -> Result<Expr, ParseError> {
         name,
         distinct,
         arguments,
+    })
+}
+
+fn walk_subquery_expression(pair: Pair<Rule>) -> Result<Expr, ParseError> {
+    let mut kind = None;
+    let mut clauses = Vec::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::kw_exists => kind = Some(SubqueryExprKind::Exists),
+            Rule::kw_count => kind = Some(SubqueryExprKind::Count),
+            Rule::clause => clauses.push(walk_clause(part)?),
+            _ => clauses.push(walk_clause(part)?),
+        }
+    }
+    validate_clause_placement(&clauses)?;
+    Ok(Expr::Subquery {
+        kind: kind
+            .ok_or_else(|| ParseError::Unexpected("subquery expression: missing kind".into()))?,
+        clauses,
     })
 }
 
@@ -1953,6 +3585,7 @@ fn is_kw_rule(rule: Rule) -> bool {
             | Rule::kw_desc
             | Rule::kw_limit
             | Rule::kw_skip
+            | Rule::kw_offset
             | Rule::kw_with
             | Rule::kw_and
             | Rule::kw_or

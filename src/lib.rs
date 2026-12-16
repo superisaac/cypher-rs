@@ -18,9 +18,12 @@
 //!
 //! Roadmap and scope: see the project README.
 
+pub mod admin;
 pub mod ast;
 pub mod cost;
 pub mod error;
+pub mod execution;
+pub mod index;
 pub mod optimize;
 mod parser;
 pub mod plan;
